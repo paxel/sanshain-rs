@@ -3,6 +3,11 @@
 This file contains historical changelog entries for sanshain-rs.
 For recent changes, see [CHANGELOG.md](CHANGELOG.md).
 
+## [4.0.1] - 2026-11-20
+
+### Added
+- The release on GitHub carries both crates as `.crate` files, the files crates.io holds, with a CycloneDX SBOM of the source, a build provenance attestation and its Sigstore bundle; `gh attestation verify <file> -R paxel/sanshain-rs` checks a download ([sanrs-1005](https://github.com/paxel/sanshain-rs/issues/14)). The library and the subcommand behave as in 4.0.0.
+
 ## [4.0.0] - 2026-11-10
 
 ### Added
