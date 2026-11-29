@@ -1,4 +1,4 @@
-# Release on tag: `git tag v4.0.1 && git push origin v4.0.1` produces everything.
+# Release on tag: `git tag v4.1.0 && git push origin v4.1.0` produces everything.
 #
 #   gate            - paxel/gates release-gate.yml: no open alert or SonarQube Cloud finding
 #                     that is not accepted, no known vulnerability, no licence outside the
@@ -31,7 +31,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v4.0.1)"
+        description: "Release tag (e.g. v4.1.0)"
         required: true
 
 env:
@@ -53,7 +53,7 @@ jobs:
 
   gate:
     needs: version
-    uses: paxel/gates/.github/workflows/release-gate.yml@02a81ad45b815cbed94f9bb6841424a624e8155f # v1.2.0
+    uses: paxel/gates/.github/workflows/release-gate.yml@dbf6f6086174ef97fe465d3ffee31bf3985f5b81 # v1.4.1
     permissions:
       contents: read
       security-events: read
@@ -126,7 +126,7 @@ jobs:
 
   provenance:
     needs: package
-    uses: paxel/gates/.github/workflows/provenance.yml@02a81ad45b815cbed94f9bb6841424a624e8155f # v1.2.0
+    uses: paxel/gates/.github/workflows/provenance.yml@dbf6f6086174ef97fe465d3ffee31bf3985f5b81 # v1.4.1
     permissions:
       contents: read
       id-token: write
