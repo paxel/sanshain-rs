@@ -3721,6 +3721,33 @@ requires:
     }
 
     #[test]
+    fn an_unquoted_version_is_never_hashed_as_a_number() {
+        // YAML reads an unquoted `1.10` as the number 1.1: the entry is
+        // refused before any hash, so `1.10` can never travel as `1.1`.
+        let entry = |version: &str| {
+            format!(
+                "serviceName: shop\nrequires:\n  - serviceName: orders\n    version: {version}\n    outputDirectory: gen\n    endpoints: [{{ method: GET, path: /orders }}]\n"
+            )
+        };
+        match Config::from_yaml_str(&entry("1.10")) {
+            Err(Error::Config(message)) => {
+                assert!(message.contains("is not a version"), "{message}");
+            }
+            other => panic!("expected a configuration error, got {other:?}"),
+        }
+        let quoted = match Config::from_yaml_str(&entry("\"1.10\"")) {
+            Ok(config) => config.requires_hash(),
+            Err(err) => panic!("config does not load: {err}"),
+        };
+        let shorter = match Config::from_yaml_str(&entry("\"1.1\"")) {
+            Ok(config) => config.requires_hash(),
+            Err(err) => panic!("config does not load: {err}"),
+        };
+        assert!(quoted.is_some());
+        assert_ne!(quoted, shorter);
+    }
+
+    #[test]
     fn without_requires_there_is_no_hash() {
         match Config::from_yaml_str("serviceName: shop\n") {
             Ok(config) => assert_eq!(config.requires_hash(), None),
