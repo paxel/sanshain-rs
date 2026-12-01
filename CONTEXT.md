@@ -48,7 +48,9 @@ is left out with a warning of the client.
 _Avoid_: Variable, template, macro
 
 **Origin**:
-Where a build came from, sent with a provide: the build URL, the change URL, tickets and a
-note, from flags or `SANSHAIN_` variables. The two URLs are also read from the CI runner's
-own variables; nothing is read from git.
+Where a build came from, sent with a provide: the build URL, the change URL, tickets, a
+note and the git branch with the branch its change targets, from flags or `SANSHAIN_`
+variables. The two URLs and the branches are also read from the CI runner's own variables.
+Git is read only for the branch name, as the last resort, from the repository's `HEAD`
+file; no git process is ever started.
 _Avoid_: Metadata, build info, provenance (that is the release's attestation)

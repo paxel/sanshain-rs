@@ -3,8 +3,11 @@
 //! **require** pinned endpoint snippets.
 //!
 //! Compatibility: **sanshain 4.x speaks Sanshain Service 2.x.** Only
-//! [`Client::catalog`] needs Sanshain Service 2.4.0 or later, and annotations
-//! ([`Client::with_annotations`]) need 2.13.0 or later.
+//! [`Client::catalog`] needs Sanshain Service 2.4.0 or later, annotations
+//! ([`Client::with_annotations`]) need 2.13.0 or later, and the git branches
+//! ([`Client::with_git_branches`]) and the require-set hash
+//! ([`Client::with_requires_hash`]) 2.18.0 or later; an older service gets
+//! the call again without what it refuses.
 //!
 //! Configuration lives in `sanshain.yaml`, the same file every other Sanshain
 //! client reads.
@@ -50,6 +53,9 @@ pub const CHANGE_URL_ENV_VAR: &str = "SANSHAIN_CHANGE_URL";
 pub const TICKETS_ENV_VAR: &str = "SANSHAIN_TICKETS";
 /// Environment variable carrying one line of intent for this provide.
 pub const NOTE_ENV_VAR: &str = "SANSHAIN_NOTE";
+/// Environment variable naming the git branch this build was built from
+/// (see [`GitBranches`]).
+pub const BRANCH_ENV_VAR: &str = "SANSHAIN_BRANCH";
 
 /// Prefix of the environment variables filling annotation placeholders:
 /// `SANSHAIN_SET_ID` fills `{{ID}}` when no `--set ID=…` does.
@@ -220,7 +226,7 @@ impl Origin {
     /// [`TICKETS_ENV_VAR`] / [`NOTE_ENV_VAR`], and for the build and change URL
     /// the runner's own variables on GitHub Actions, GitLab CI and Jenkins.
     /// Tickets and the note are human intent and never come from the runner.
-    /// Nothing is read from git.
+    /// Nothing is read from git; the branches are [`GitBranches`].
     pub fn resolve_with(flags: &OriginFlags<'_>, env: impl Fn(&str) -> Option<String>) -> Origin {
         let build_url = first(&[
             flags.build_url.map(str::to_string),
@@ -288,6 +294,136 @@ pub(crate) fn origin_field_refused(body: &str) -> bool {
     ["build_url", "change_url", "tickets", "note"]
         .iter()
         .any(|field| body.contains(&format!("unknown field `{field}`")))
+}
+
+/// The git branch a build was built from and the branch its pull or merge
+/// request targets, sent with a provide beside the [`Origin`] (Sanshain
+/// Service 2.18.0 or later; see [`Client::with_git_branches`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GitBranches {
+    pub branch: Option<String>,
+    pub target_branch: Option<String>,
+}
+
+impl GitBranches {
+    /// The branches of this build from the flag, the process environment and,
+    /// as the last resort, the git `HEAD` of the current directory; see
+    /// [`GitBranches::resolve_with`] and [`git_head`].
+    pub fn resolve(flag: Option<&str>) -> GitBranches {
+        GitBranches::resolve_with(
+            flag,
+            |name| std::env::var(name).ok(),
+            || std::env::current_dir().ok().and_then(|dir| git_head(&dir)),
+        )
+    }
+
+    /// The source branch: the explicit flag first, then [`BRANCH_ENV_VAR`],
+    /// then the runner's own variables (GitHub Actions `GITHUB_HEAD_REF` on a
+    /// pull request, else `GITHUB_REF_NAME`; GitLab CI
+    /// `CI_MERGE_REQUEST_SOURCE_BRANCH_NAME`, else `CI_COMMIT_REF_NAME`;
+    /// Jenkins `CHANGE_BRANCH`, else `BRANCH_NAME`), and only when none names
+    /// one, `git_head`. The target branch comes from the runner alone
+    /// (`GITHUB_BASE_REF`, `CI_MERGE_REQUEST_TARGET_BRANCH_NAME`,
+    /// `CHANGE_TARGET`).
+    pub fn resolve_with(
+        flag: Option<&str>,
+        env: impl Fn(&str) -> Option<String>,
+        git_head: impl FnOnce() -> Option<String>,
+    ) -> GitBranches {
+        let branch = first(&[
+            flag.map(str::to_string),
+            env(BRANCH_ENV_VAR),
+            env("GITHUB_HEAD_REF"),
+            env("GITHUB_REF_NAME"),
+            env("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME"),
+            env("CI_COMMIT_REF_NAME"),
+            env("CHANGE_BRANCH"),
+            env("BRANCH_NAME"),
+        ])
+        .or_else(|| first(&[git_head()]));
+        let target_branch = first(&[
+            env("GITHUB_BASE_REF"),
+            env("CI_MERGE_REQUEST_TARGET_BRANCH_NAME"),
+            env("CHANGE_TARGET"),
+        ]);
+        GitBranches {
+            branch,
+            target_branch,
+        }
+    }
+
+    /// Whether neither branch is known.
+    pub fn is_empty(&self) -> bool {
+        self.branch.is_none() && self.target_branch.is_none()
+    }
+
+    /// Adds the known branches to a provide payload; unknown ones stay absent.
+    fn apply_to_payload(&self, map: &mut serde_json::Map<String, Value>) {
+        if let Some(branch) = &self.branch {
+            map.insert("git_branch".to_string(), Value::String(branch.clone()));
+        }
+        if let Some(target) = &self.target_branch {
+            map.insert(
+                "git_target_branch".to_string(),
+                Value::String(target.clone()),
+            );
+        }
+    }
+}
+
+/// The branch git has checked out in `dir`, read from `HEAD` in the
+/// repository's git directory: `dir` or the closest parent holding `.git` is
+/// the work tree, and a `.git` file (a linked work tree, a submodule) names
+/// the git directory in its `gitdir:` line. No git process runs. A detached
+/// `HEAD`, a directory outside a repository or an unreadable file give
+/// `None`, without a warning.
+pub fn git_head(dir: &Path) -> Option<String> {
+    let start = std::path::absolute(dir).ok()?;
+    for work_tree in start.ancestors() {
+        let dot_git = work_tree.join(".git");
+        if dot_git.is_dir() {
+            return branch_in(&dot_git);
+        }
+        if dot_git.is_file() {
+            let line = first_line(&dot_git)?;
+            let git_dir = line.strip_prefix("gitdir:")?.trim();
+            return branch_in(&work_tree.join(git_dir));
+        }
+    }
+    None
+}
+
+/// The branch `HEAD` of a git directory names; `None` for a detached `HEAD`.
+fn branch_in(git_dir: &Path) -> Option<String> {
+    let head = first_line(&git_dir.join("HEAD"))?;
+    first(&[head.strip_prefix("ref: refs/heads/").map(str::to_string)])
+}
+
+/// The first line of a file, trimmed; `None` for an unreadable file.
+fn first_line(file: &Path) -> Option<String> {
+    let content = fs::read_to_string(file).ok()?;
+    Some(content.lines().next().unwrap_or("").trim().to_string())
+}
+
+/// What a provide prints when an older service refused the git branches and
+/// the provide was repeated without them.
+pub const GIT_BRANCH_DROPPED_WARNING: &str =
+    "Sanshain Service before 2.18.0 does not take the git branch; providing without it";
+
+/// Whether a `422` body names `git_branch` or `git_target_branch` as unknown.
+pub(crate) fn git_branch_field_refused(body: &str) -> bool {
+    body.contains("unknown field `git_branch`")
+        || body.contains("unknown field `git_target_branch`")
+}
+
+/// What a require prints, once per [`Client`], when an older service refused
+/// the require-set hash and the call was repeated without it.
+pub const REQUIRES_HASH_DROPPED_WARNING: &str =
+    "Sanshain Service before 2.18.0 does not take the require-set hash; requiring without it";
+
+/// Whether a refusal names `requires_hash` as the unknown field.
+pub(crate) fn requires_hash_field_refused(body: &str) -> bool {
+    body.contains("unknown field `requires_hash`")
 }
 
 /// The first value that is not blank, trimmed.
@@ -1390,6 +1526,55 @@ impl Config {
         let unknown_fields = unknown_fields(&YamlNode::from_json(value));
         validate(value, unknown_fields)
     }
+
+    /// The hash of the `requires` section that every require sends as
+    /// `requires_hash`, so Sanshain Service 2.18.0 numbers the Consumer's
+    /// require-set versions; the same in every Sanshain client. One line per
+    /// endpoint: `serviceName`, the API type as the service spells it
+    /// (`openapi` when not set, `grpc` as `proto`), `version` as written,
+    /// `method` (upper case for OpenAPI, as written otherwise) and `path`,
+    /// joined by a tab and ended by a newline. The lines are sorted by their
+    /// UTF-8 bytes, a repeated line counts once, and the hash is the SHA-256 of
+    /// the lines, as 64 lower-case hex digits. `outputDirectory` and `format`
+    /// change files, not the set, and are left out. `None` without endpoints.
+    pub fn requires_hash(&self) -> Option<String> {
+        // `String` orders by its UTF-8 bytes.
+        let lines: std::collections::BTreeSet<String> = self
+            .requires
+            .iter()
+            .flat_map(|entry| {
+                entry.endpoints.iter().map(move |endpoint| {
+                    let method = if entry.api_type == ApiType::OpenApi {
+                        endpoint.method.to_uppercase()
+                    } else {
+                        endpoint.method.clone()
+                    };
+                    format!(
+                        "{}\t{}\t{}\t{method}\t{}\n",
+                        entry.service_name,
+                        entry.api_type.as_str(),
+                        entry.version,
+                        endpoint.path
+                    )
+                })
+            })
+            .collect();
+        if lines.is_empty() {
+            return None;
+        }
+        let mut sha256 = ring::digest::Context::new(&ring::digest::SHA256);
+        for line in &lines {
+            sha256.update(line.as_bytes());
+        }
+        Some(
+            sha256
+                .finish()
+                .as_ref()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        )
+    }
 }
 
 /// Resolves the server base URL: the `SANSHAIN_URL` environment variable wins
@@ -1825,10 +2010,15 @@ pub struct Client {
     token: Option<String>,
     stream: Stream,
     origin: Origin,
+    git_branches: GitBranches,
     /// The filled annotations; see [`Client::with_annotations`].
     annotations: Vec<Annotation>,
     /// Set once the service refused annotations: later calls send none.
     annotations_refused: AtomicBool,
+    /// See [`Client::with_requires_hash`].
+    requires_hash: Option<String>,
+    /// Set once the service refused the require-set hash: later requires send none.
+    requires_hash_refused: AtomicBool,
     /// Every [`WARNING_HEADER`] value received and not yet taken.
     warnings: Mutex<Vec<String>>,
     agent: ureq::Agent,
@@ -1967,8 +2157,11 @@ impl Client {
             token,
             stream: Stream::None,
             origin: Origin::default(),
+            git_branches: GitBranches::default(),
             annotations: Vec::new(),
             annotations_refused: AtomicBool::new(false),
+            requires_hash: None,
+            requires_hash_refused: AtomicBool::new(false),
             warnings: Mutex::new(Vec::new()),
             agent: agent(),
         }
@@ -1987,6 +2180,29 @@ impl Client {
     /// Declares what this build says about why it provides (see [`Origin`]).
     pub fn with_origin(mut self, origin: Origin) -> Self {
         self.origin = origin;
+        self
+    }
+
+    /// Declares the git branch this build was built from and the branch its
+    /// change targets (see [`GitBranches`]); a provide sends them.
+    ///
+    /// Needs Sanshain Service 2.18.0 or later. An older service refuses them
+    /// by name; the provide is then repeated without the two branches, the
+    /// rest of the origin kept, and [`GIT_BRANCH_DROPPED_WARNING`] is printed.
+    pub fn with_git_branches(mut self, git_branches: GitBranches) -> Self {
+        self.git_branches = git_branches;
+        self
+    }
+
+    /// Declares the hash of the `requires` section (see
+    /// [`Config::requires_hash`]); every require and bundle sends it.
+    /// [`Client::from_config`] sets it from the configuration.
+    ///
+    /// Needs Sanshain Service 2.18.0 or later. An older service refuses it by
+    /// name; the call is then repeated without it, this client sends no hash
+    /// from then on, and [`REQUIRES_HASH_DROPPED_WARNING`] is printed once.
+    pub fn with_requires_hash(mut self, requires_hash: Option<String>) -> Self {
+        self.requires_hash = requires_hash;
         self
     }
 
@@ -2032,31 +2248,52 @@ impl Client {
         }
     }
 
-    /// Sends with the annotations, and once more without them when the
-    /// answer is `refused_status` naming them as an unknown field — what a
-    /// service before 2.13.0 says. Any other refusal is handed back with its
-    /// body read.
-    fn send_annotated(
+    /// The require-set hash a require sends: `None` once the service refused it.
+    fn requires_hash_to_send(&self) -> Option<&str> {
+        if self.requires_hash_refused.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.requires_hash.as_deref()
+    }
+
+    /// Stops sending the require-set hash, warning the first time.
+    fn refuse_requires_hash(&self) {
+        if !self.requires_hash_refused.swap(true, Ordering::Relaxed) {
+            eprintln!("warning: {REQUIRES_HASH_DROPPED_WARNING}");
+        }
+    }
+
+    /// Sends with the system annotations and, when `with_hash`, the require-set
+    /// hash, and again without whichever the answer `refused_status` names as
+    /// an unknown field — what a service before 2.13.0 says of annotations and
+    /// one before 2.18.0 of the hash. Each refusal drops its field for the rest
+    /// of the run. Any other refusal is handed back with its body read.
+    fn send_refusable(
         &self,
-        annotations: Option<Value>,
         refused_status: u16,
-        send: impl Fn(Option<&Value>) -> std::result::Result<Response, Failure>,
+        with_hash: bool,
+        send: impl Fn(Option<&Value>, Option<&str>) -> std::result::Result<Response, Failure>,
     ) -> std::result::Result<Response, Failure> {
-        let Some(annotations) = annotations else {
-            return send(None);
-        };
-        match send(Some(&annotations)) {
-            Err(Failure::Status(status, mut response)) if status == refused_status => {
-                self.record_warnings(&response);
-                let body = body_string(&mut response).unwrap_or_default();
-                if annotations_field_refused(&body) {
-                    self.refuse_annotations();
-                    send(None)
-                } else {
-                    Err(Failure::Answered(status, body))
-                }
+        loop {
+            let annotations = self.annotations_json(false);
+            let hash = self.requires_hash_to_send().filter(|_| with_hash);
+            if annotations.is_none() && hash.is_none() {
+                return send(None, None);
             }
-            other => other,
+            match send(annotations.as_ref(), hash) {
+                Err(Failure::Status(status, mut response)) if status == refused_status => {
+                    self.record_warnings(&response);
+                    let body = body_string(&mut response).unwrap_or_default();
+                    if annotations.is_some() && annotations_field_refused(&body) {
+                        self.refuse_annotations();
+                    } else if hash.is_some() && requires_hash_field_refused(&body) {
+                        self.refuse_requires_hash();
+                    } else {
+                        return Err(Failure::Answered(status, body));
+                    }
+                }
+                other => return other,
+            }
         }
     }
 
@@ -2067,7 +2304,8 @@ impl Client {
             config.sanshain_url.as_deref(),
             std::env::var(URL_ENV_VAR).ok().as_deref(),
         )?;
-        Ok(Self::new(url, std::env::var(TOKEN_ENV_VAR).ok()))
+        Ok(Self::new(url, std::env::var(TOKEN_ENV_VAR).ok())
+            .with_requires_hash(config.requires_hash()))
     }
 
     /// Every [`WARNING_HEADER`] line the server sent since the last call of
@@ -2117,6 +2355,7 @@ impl Client {
         let annotations = self.annotations_json(true);
         let mut send_annotations = annotations.is_some();
         let mut send_origin = !self.origin.is_empty();
+        let mut send_branches = !self.git_branches.is_empty();
         let url = format!("{}{}", self.base_url, entry.api_type.provide_path());
         let sent = loop {
             let mut payload = plain.clone();
@@ -2124,22 +2363,31 @@ impl Client {
                 if send_origin {
                     self.origin.apply_to_payload(map);
                 }
+                if send_branches {
+                    self.git_branches.apply_to_payload(map);
+                }
                 if let (true, Some(annotations)) = (send_annotations, &annotations) {
                     map.insert("annotations".to_string(), annotations.clone());
                 }
             }
             match checked(send_json(self.with_auth(self.agent.post(&url)), &payload)) {
                 // An older service refuses a field it does not know by name,
-                // one field per answer: annotations before 2.13.0, the origin
-                // before 2.9.0. The provide must not fail for a fact the
-                // service cannot store, so each refusal drops that field and
-                // repeats it; a 2.8 service refuses both, in either order.
-                Err(Failure::Status(422, mut response)) if send_annotations || send_origin => {
+                // one field per answer: the git branches before 2.18.0,
+                // annotations before 2.13.0, the origin before 2.9.0. The
+                // provide must not fail for a fact the service cannot store,
+                // so each refusal drops that field and repeats it; a 2.8
+                // service refuses all three, in any order.
+                Err(Failure::Status(422, mut response))
+                    if send_annotations || send_origin || send_branches =>
+                {
                     self.record_warnings(&response);
                     let body = body_string(&mut response).unwrap_or_default();
                     if send_annotations && annotations_field_refused(&body) {
                         self.refuse_annotations();
                         send_annotations = false;
+                    } else if send_branches && git_branch_field_refused(&body) {
+                        eprintln!("warning: {GIT_BRANCH_DROPPED_WARNING}");
+                        send_branches = false;
                     } else if send_origin && origin_field_refused(&body) {
                         eprintln!("warning: {ORIGIN_DROPPED_WARNING}");
                         send_origin = false;
@@ -2192,13 +2440,12 @@ impl Client {
     /// `outputDirectory`. Returns the path of the written file. A single
     /// endpoint uses `GET /require*`; several use `POST /require-bundle`.
     pub fn require(&self, consumername: &str, entry: &RequireEntry) -> Result<PathBuf> {
-        let annotations = self.annotations_json(false);
         let result = if let [endpoint] = entry.endpoints.as_slice() {
             let url = format!("{}{}", self.base_url, entry.api_type.require_path());
-            // A service before 2.13.0 refuses the unknown query parameter
-            // with a 400 — checked before the `format` refusal, since it
+            // A service before 2.13.0 (annotations) or 2.18.0 (the hash)
+            // refuses the unknown query parameter with a 400 — checked before the `format` refusal, since it
             // lists `format` among the fields it expects.
-            self.send_annotated(annotations, 400, |annotations| {
+            self.send_refusable(400, true, |annotations, hash| {
                 let mut request = self.with_auth(self.agent.get(&url));
                 for (key, value) in require_query(consumername, entry, endpoint, &self.stream) {
                     request = request.query(key, value);
@@ -2206,18 +2453,26 @@ impl Client {
                 if let Some(annotations) = annotations {
                     request = request.query("annotations", annotations.to_string());
                 }
+                if let Some(hash) = hash {
+                    request = request.query("requires_hash", hash);
+                }
                 checked(request.call())
             })
         } else {
             let url = format!("{}/require-bundle", self.base_url);
-            self.send_annotated(annotations, 422, |annotations| {
+            self.send_refusable(422, true, |annotations, hash| {
                 let mut request = self.with_auth(self.agent.post(&url));
                 for (key, value) in format_query(entry) {
                     request = request.query(key, value);
                 }
                 let mut payload = require_bundle_payload(consumername, entry, &self.stream);
-                if let (Some(map), Some(annotations)) = (payload.as_object_mut(), annotations) {
-                    map.insert("annotations".to_string(), annotations.clone());
+                if let Some(map) = payload.as_object_mut() {
+                    if let Some(annotations) = annotations {
+                        map.insert("annotations".to_string(), annotations.clone());
+                    }
+                    if let Some(hash) = hash {
+                        map.insert("requires_hash".to_string(), Value::String(hash.to_string()));
+                    }
                 }
                 checked(send_json(request, &payload))
             })
@@ -2276,7 +2531,7 @@ impl Client {
             self.base_url,
             encode_path_segment(service_name)
         );
-        let sent = self.send_annotated(self.annotations_json(false), 422, |annotations| {
+        let sent = self.send_refusable(422, false, |annotations, _| {
             let mut payload = catalog_payload(&content, &self.stream);
             if let (Some(map), Some(annotations)) = (payload.as_object_mut(), annotations) {
                 map.insert("annotations".to_string(), annotations.clone());
@@ -3245,6 +3500,259 @@ requires:
             ]),
         );
         assert_eq!(push.change_url, None);
+    }
+
+    fn no_git() -> Option<String> {
+        None
+    }
+
+    fn branch(env: &[(&str, &str)]) -> Option<String> {
+        GitBranches::resolve_with(None, env_of(env), no_git).branch
+    }
+
+    #[test]
+    fn the_branch_flag_beats_the_environment_which_beats_the_runner_and_git() {
+        let env = env_of(&[
+            ("SANSHAIN_BRANCH", "env-branch"),
+            ("GITHUB_REF_NAME", "main"),
+        ]);
+        let from_flag =
+            GitBranches::resolve_with(Some(" flag-branch "), &env, || Some("local".into()));
+        assert_eq!(from_flag.branch.as_deref(), Some("flag-branch"));
+        assert_eq!(
+            GitBranches::resolve_with(None, &env, || Some("local".into())).branch,
+            Some("env-branch".into())
+        );
+        assert_eq!(
+            GitBranches::resolve_with(Some("  "), env_of(&[]), || Some("local".into())),
+            GitBranches {
+                branch: Some("local".into()),
+                target_branch: None,
+            }
+        );
+        assert!(GitBranches::resolve_with(None, env_of(&[]), no_git).is_empty());
+    }
+
+    #[test]
+    fn git_is_asked_only_when_nothing_else_names_a_branch() {
+        let asked = std::cell::Cell::new(false);
+        let branches = GitBranches::resolve_with(None, env_of(&[("BRANCH_NAME", "main")]), || {
+            asked.set(true);
+            Some("local".into())
+        });
+        assert_eq!(branches.branch.as_deref(), Some("main"));
+        assert!(!asked.get());
+    }
+
+    #[test]
+    fn the_branches_come_from_github_gitlab_and_jenkins() {
+        let pull = GitBranches::resolve_with(
+            None,
+            env_of(&[
+                ("GITHUB_HEAD_REF", "feature/users"),
+                ("GITHUB_REF_NAME", "42/merge"),
+                ("GITHUB_BASE_REF", "main"),
+            ]),
+            no_git,
+        );
+        assert_eq!(
+            pull,
+            GitBranches {
+                branch: Some("feature/users".into()),
+                target_branch: Some("main".into()),
+            }
+        );
+        // A push build sets GITHUB_HEAD_REF and GITHUB_BASE_REF empty.
+        let push = GitBranches::resolve_with(
+            None,
+            env_of(&[
+                ("GITHUB_HEAD_REF", ""),
+                ("GITHUB_REF_NAME", "main"),
+                ("GITHUB_BASE_REF", ""),
+            ]),
+            no_git,
+        );
+        assert_eq!(push.branch.as_deref(), Some("main"));
+        assert_eq!(push.target_branch, None);
+        let merge_request = GitBranches::resolve_with(
+            None,
+            env_of(&[
+                ("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME", "feature/users"),
+                ("CI_COMMIT_REF_NAME", "develop"),
+                ("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "develop"),
+            ]),
+            no_git,
+        );
+        assert_eq!(merge_request.branch.as_deref(), Some("feature/users"));
+        assert_eq!(merge_request.target_branch.as_deref(), Some("develop"));
+        assert_eq!(
+            branch(&[("CI_COMMIT_REF_NAME", "develop")]).as_deref(),
+            Some("develop")
+        );
+        let change = GitBranches::resolve_with(
+            None,
+            env_of(&[
+                ("CHANGE_BRANCH", "feature/users"),
+                ("BRANCH_NAME", "PR-7"),
+                ("CHANGE_TARGET", "main"),
+            ]),
+            no_git,
+        );
+        assert_eq!(change.branch.as_deref(), Some("feature/users"));
+        assert_eq!(change.target_branch.as_deref(), Some("main"));
+        assert_eq!(branch(&[("BRANCH_NAME", "main")]).as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn the_branches_travel_in_the_payload_only_when_known() {
+        let mut map = serde_json::Map::new();
+        GitBranches {
+            branch: Some("feature/users".into()),
+            target_branch: Some("main".into()),
+        }
+        .apply_to_payload(&mut map);
+        assert_eq!(
+            Value::Object(map),
+            json!({"git_branch": "feature/users", "git_target_branch": "main"})
+        );
+        let mut map = serde_json::Map::new();
+        GitBranches {
+            branch: Some("main".into()),
+            target_branch: None,
+        }
+        .apply_to_payload(&mut map);
+        assert_eq!(Value::Object(map), json!({"git_branch": "main"}));
+    }
+
+    #[test]
+    fn only_a_refusal_naming_a_branch_field_drops_the_branches() {
+        assert!(git_branch_field_refused(
+            "unknown field `git_branch`, expected one of `build_url`"
+        ));
+        assert!(git_branch_field_refused(
+            "unknown field `git_target_branch`"
+        ));
+        assert!(!git_branch_field_refused(
+            "unknown field `colour`, expected one of `git_branch`, `git_target_branch`"
+        ));
+        assert!(requires_hash_field_refused(
+            "unknown field `requires_hash`, expected one of `version`"
+        ));
+        assert!(!requires_hash_field_refused(
+            "unknown field `colour`, expected one of `requires_hash`"
+        ));
+    }
+
+    const VECTOR_HASH: &str = "9ec074b7c58fcb5bf4dae1e12d285a617adf3310785b31d33ac4e0820afa35ca";
+
+    fn requires_hash(requires: &str) -> Option<String> {
+        match Config::from_yaml_str(&format!("serviceName: shop\nrequires:\n{requires}")) {
+            Ok(config) => config.requires_hash(),
+            Err(err) => panic!("config does not load: {err}"),
+        }
+    }
+
+    const ORDERS: &str = "  - serviceName: orders\n    version: 2.5.0\n    outputDirectory: gen\n    endpoints: [{ method: GET, path: /orders }]\n";
+    const BILLING: &str = "  - serviceName: billing\n    version: 1.0.0\n    outputDirectory: gen\n    endpoints: [{ method: POST, path: /invoices }]\n";
+
+    #[test]
+    fn the_requires_hash_matches_the_shared_test_vector() {
+        assert_eq!(
+            requires_hash(&format!("{ORDERS}{BILLING}")).as_deref(),
+            Some(VECTOR_HASH)
+        );
+    }
+
+    #[test]
+    fn the_requires_hash_ignores_order_output_format_repeats_and_the_method_case_of_openapi() {
+        let shuffled = "  - serviceName: billing\n    apiType: openapi\n    version: 1.0.0\n    outputDirectory: elsewhere\n    endpoints: [{ method: post, path: /invoices }, { method: POST, path: /invoices }]\n  - serviceName: orders\n    version: 2.5.0\n    outputDirectory: gen\n    endpoints: [{ method: Get, path: /orders }]\n";
+        assert_eq!(requires_hash(shuffled).as_deref(), Some(VECTOR_HASH));
+        let formatted = "  - serviceName: events\n    apiType: asyncapi\n    version: 1.0.0\n    outputDirectory: gen\n    endpoints: [{ method: SUBSCRIBE, path: orders.created }]\n";
+        let with_format = "  - serviceName: events\n    apiType: asyncapi\n    version: 1.0.0\n    outputDirectory: gen\n    format: openapi\n    endpoints: [{ method: SUBSCRIBE, path: orders.created }]\n";
+        assert_eq!(requires_hash(formatted), requires_hash(with_format));
+    }
+
+    #[test]
+    fn the_requires_hash_changes_with_a_pin_or_an_endpoint() {
+        let base = requires_hash(ORDERS);
+        let pin = requires_hash(&ORDERS.replace("2.5.0", "2.6.0"));
+        let written = requires_hash(&ORDERS.replace("2.5.0", "v2.5.0"));
+        let endpoint = requires_hash(&ORDERS.replace("/orders", "/order"));
+        assert_ne!(base, pin);
+        assert_ne!(base, written);
+        assert_ne!(base, endpoint);
+        assert_eq!(base.as_ref().map(String::len), Some(64));
+    }
+
+    #[test]
+    fn the_requires_hash_spells_grpc_as_proto_and_keeps_the_method_of_other_types() {
+        let entry = |api_type: &str, method: &str| {
+            format!(
+                "  - serviceName: pay\n    apiType: {api_type}\n    version: 1.0.0\n    outputDirectory: gen\n    endpoints: [{{ method: {method}, path: pay.v1.Payments }}]\n"
+            )
+        };
+        assert_eq!(
+            requires_hash(&entry("grpc", "Charge")),
+            requires_hash(&entry("proto", "Charge"))
+        );
+        assert_ne!(
+            requires_hash(&entry("proto", "Charge")),
+            requires_hash(&entry("proto", "CHARGE"))
+        );
+    }
+
+    #[test]
+    fn the_requires_hash_sorts_the_lines_by_their_utf8_bytes() {
+        // U+FF5E sorts after U+1F600 by UTF-16 units but before it by UTF-8
+        // bytes: the order the entries are written in changes nothing.
+        let a = "  - serviceName: \"\u{FF5E}\"\n    version: 1.0.0\n    outputDirectory: gen\n    endpoints: [{ method: GET, path: /a }]\n";
+        let b = "  - serviceName: \"\u{1F600}\"\n    version: 1.0.0\n    outputDirectory: gen\n    endpoints: [{ method: GET, path: /a }]\n";
+        let mut expected = ring::digest::Context::new(&ring::digest::SHA256);
+        expected.update("\u{FF5E}\topenapi\t1.0.0\tGET\t/a\n".as_bytes());
+        expected.update("\u{1F600}\topenapi\t1.0.0\tGET\t/a\n".as_bytes());
+        let expected: String = expected
+            .finish()
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(requires_hash(&format!("{a}{b}")), Some(expected.clone()));
+        assert_eq!(requires_hash(&format!("{b}{a}")), Some(expected));
+    }
+
+    #[test]
+    fn an_unquoted_version_is_never_hashed_as_a_number() {
+        // YAML reads an unquoted `1.10` as the number 1.1: the entry is
+        // refused before any hash, so `1.10` can never travel as `1.1`.
+        let entry = |version: &str| {
+            format!(
+                "serviceName: shop\nrequires:\n  - serviceName: orders\n    version: {version}\n    outputDirectory: gen\n    endpoints: [{{ method: GET, path: /orders }}]\n"
+            )
+        };
+        match Config::from_yaml_str(&entry("1.10")) {
+            Err(Error::Config(message)) => {
+                assert!(message.contains("is not a version"), "{message}");
+            }
+            other => panic!("expected a configuration error, got {other:?}"),
+        }
+        let quoted = match Config::from_yaml_str(&entry("\"1.10\"")) {
+            Ok(config) => config.requires_hash(),
+            Err(err) => panic!("config does not load: {err}"),
+        };
+        let shorter = match Config::from_yaml_str(&entry("\"1.1\"")) {
+            Ok(config) => config.requires_hash(),
+            Err(err) => panic!("config does not load: {err}"),
+        };
+        assert!(quoted.is_some());
+        assert_ne!(quoted, shorter);
+    }
+
+    #[test]
+    fn without_requires_there_is_no_hash() {
+        match Config::from_yaml_str("serviceName: shop\n") {
+            Ok(config) => assert_eq!(config.requires_hash(), None),
+            Err(err) => panic!("config does not load: {err}"),
+        }
     }
 
     #[test]

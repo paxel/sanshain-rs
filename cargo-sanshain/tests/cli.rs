@@ -117,6 +117,12 @@ fn project(name: &str) -> PathBuf {
     if let Err(err) = std::fs::create_dir_all(&dir) {
         panic!("failed to create {}: {err}", dir.display());
     }
+    // A repository of its own with a detached HEAD: the last resort for the
+    // branch must not find this checkout's.
+    write(
+        &dir.join(".git/HEAD"),
+        "0123456789abcdef0123456789abcdef01234567\n",
+    );
     dir
 }
 
@@ -145,7 +151,7 @@ fn run(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
     command.arg("sanshain").args(args).current_dir(dir);
     // The runner's own variables feed the origin of a provide: a test run
     // inside GitHub Actions must not send its build URL either.
-    const RUNNER: [&str; 9] = [
+    const RUNNER: [&str; 18] = [
         "GITHUB_SERVER_URL",
         "GITHUB_REPOSITORY",
         "GITHUB_RUN_ID",
@@ -155,6 +161,15 @@ fn run(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
         "CI_MERGE_REQUEST_IID",
         "BUILD_URL",
         "CHANGE_URL",
+        "GITHUB_HEAD_REF",
+        "GITHUB_REF_NAME",
+        "GITHUB_BASE_REF",
+        "CI_MERGE_REQUEST_SOURCE_BRANCH_NAME",
+        "CI_COMMIT_REF_NAME",
+        "CI_MERGE_REQUEST_TARGET_BRANCH_NAME",
+        "CHANGE_BRANCH",
+        "BRANCH_NAME",
+        "CHANGE_TARGET",
     ];
     for (key, _) in std::env::vars() {
         if key.starts_with("SANSHAIN_") || RUNNER.contains(&key.as_str()) {
@@ -1204,6 +1219,155 @@ fn provide_sends_the_origin_of_the_build() {
         body.contains(r#""change_url":"https://github.com/acme/orders/pull/7""#),
         "{body}"
     );
+}
+
+#[test]
+fn provide_sends_the_branch_from_flag_environment_runner_or_git_head() {
+    /// The project's name, the arguments, the environment and the branch sent.
+    type Case<'a> = (&'a str, &'a [&'a str], &'a [(&'a str, &'a str)], &'a str);
+    let cases: [Case<'_>; 4] = [
+        (
+            "branch_flag",
+            &["provide", "--branch", "flag-branch"],
+            &[("SANSHAIN_BRANCH", "env-branch")],
+            "flag-branch",
+        ),
+        (
+            "branch_env",
+            &["provide"],
+            &[
+                ("SANSHAIN_BRANCH", "env-branch"),
+                ("GITHUB_REF_NAME", "main"),
+            ],
+            "env-branch",
+        ),
+        (
+            "branch_runner",
+            &["provide"],
+            &[("GITHUB_REF_NAME", "main")],
+            "main",
+        ),
+        ("branch_git_head", &["provide"], &[], "local-work"),
+    ];
+    for (name, args, envs, expected) in cases {
+        let (url, handle) = mock_server(vec![stored_response()]);
+        let dir = provide_project(name, &url);
+        write(&dir.join(".git/HEAD"), "ref: refs/heads/local-work\n");
+        let output = run(&dir, args, envs);
+        assert_success(&output);
+        let requests = joined_requests(handle);
+        let body = requests[0].split("\r\n\r\n").nth(1).unwrap_or("");
+        assert!(
+            body.contains(&format!(r#""git_branch":"{expected}""#)),
+            "{name}: {body}"
+        );
+        assert!(!body.contains("git_target_branch"), "{name}: {body}");
+    }
+}
+
+#[test]
+fn provide_sends_the_target_branch_of_a_pull_request() {
+    let (url, handle) = mock_server(vec![stored_response()]);
+    let dir = provide_project("branch_pull_request", &url);
+    let output = run(
+        &dir,
+        &["provide"],
+        &[
+            ("GITHUB_HEAD_REF", "feature/users"),
+            ("GITHUB_BASE_REF", "main"),
+        ],
+    );
+    assert_success(&output);
+    let requests = joined_requests(handle);
+    let body = requests[0].split("\r\n\r\n").nth(1).unwrap_or("");
+    assert!(body.contains(r#""git_branch":"feature/users""#), "{body}");
+    assert!(body.contains(r#""git_target_branch":"main""#), "{body}");
+}
+
+#[test]
+fn a_detached_head_sends_no_branch() {
+    let (url, handle) = mock_server(vec![stored_response()]);
+    let dir = provide_project("branch_detached", &url);
+    let output = run(&dir, &["provide"], &[]);
+    assert_success(&output);
+    let requests = joined_requests(handle);
+    assert!(!requests[0].contains("git_"), "{}", requests[0]);
+}
+
+#[test]
+fn an_older_service_refusing_the_branch_gets_the_provide_without_it() {
+    let (url, handle) = mock_server(vec![
+        http_response(
+            "422 Unprocessable Entity",
+            "Failed to deserialize the JSON body into the target type: unknown field `git_branch`",
+        ),
+        stored_response(),
+    ]);
+    let dir = provide_project("branch_old_server", &url);
+    let output = run(
+        &dir,
+        &[
+            "provide",
+            "--branch",
+            "feature/users",
+            "--note",
+            "Adds users",
+        ],
+        &[],
+    );
+    assert_success(&output);
+    assert!(
+        stderr(&output).contains("does not take the git branch"),
+        "{}",
+        stderr(&output)
+    );
+    let requests = joined_requests(handle);
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(requests[0].contains(r#""git_branch":"feature/users""#));
+    assert!(!requests[1].contains("git_branch"), "{}", requests[1]);
+    assert!(
+        requests[1].contains(r#""note":"Adds users""#),
+        "{}",
+        requests[1]
+    );
+}
+
+#[test]
+fn require_sends_the_hash_and_an_older_service_gets_it_once_refused_no_more() {
+    let dir = project("require_hash");
+    let (url, handle) = mock_server(vec![
+        http_response(
+            "400 Bad Request",
+            "Failed to deserialize query string: unknown field `requires_hash`",
+        ),
+        http_response("200 OK", "openapi: 3.0.3\n"),
+        http_response("200 OK", "openapi: 3.0.3\n"),
+    ]);
+    write(
+        &dir.join("sanshain.yaml"),
+        &format!(
+            "serviceName: gateway-service\nsanshainUrl: {url}\nrequires:\n  - serviceName: orders\n    version: 2.5.0\n    outputDirectory: out\n    endpoints:\n      - method: GET\n        path: /orders\n  - serviceName: billing\n    version: 1.0.0\n    outputDirectory: out\n    endpoints:\n      - method: POST\n        path: /invoices\n"
+        ),
+    );
+    let output = run(&dir, &["require"], &[]);
+    assert_success(&output);
+    let err = stderr(&output);
+    assert_eq!(
+        err.matches("does not take the require-set hash").count(),
+        1,
+        "{err}"
+    );
+    let requests = joined_requests(handle);
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    assert!(
+        requests[0].contains(
+            "requires_hash=9ec074b7c58fcb5bf4dae1e12d285a617adf3310785b31d33ac4e0820afa35ca"
+        ),
+        "{}",
+        requests[0]
+    );
+    assert!(!requests[1].contains("requires_hash"), "{}", requests[1]);
+    assert!(!requests[2].contains("requires_hash"), "{}", requests[2]);
 }
 
 #[test]
