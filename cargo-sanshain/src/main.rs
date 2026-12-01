@@ -1,7 +1,7 @@
 use anyhow::bail;
 use clap::{Parser, Subcommand};
 use sanshain::{
-    Annotation, BEST_EFFORT_ENV_VAR, CONFIG_FILE, Client, Config, Origin, OriginFlags,
+    Annotation, BEST_EFFORT_ENV_VAR, CONFIG_FILE, Client, Config, GitBranches, Origin, OriginFlags,
     ProvideEntry, STRICT_ENV_VAR, Stability, Stream, fill_annotations, puzzled_cat,
     resolve_switch_with,
 };
@@ -98,8 +98,9 @@ impl SetArgs {
 }
 
 /// Why this build provides — stored with the version as its origin. The build
-/// and change URL default to the runner's own variables (GitHub Actions,
-/// GitLab CI, Jenkins); tickets and the note come only from the pipeline.
+/// and change URL and the branch default to the runner's own variables (GitHub
+/// Actions, GitLab CI, Jenkins), the branch last to the repository's git HEAD;
+/// tickets and the note come only from the pipeline.
 #[derive(clap::Args)]
 struct OriginArgs {
     /// Where this build ran (same as SANSHAIN_BUILD_URL; default: the runner's own variable)
@@ -114,6 +115,9 @@ struct OriginArgs {
     /// One line of intent for this provide (same as SANSHAIN_NOTE)
     #[arg(long, value_name = "TEXT")]
     note: Option<String>,
+    /// The git branch this build was built from (same as SANSHAIN_BRANCH; default: the runner's own variable, else the repository's git HEAD)
+    #[arg(long, value_name = "BRANCH")]
+    branch: Option<String>,
 }
 
 impl OriginArgs {
@@ -124,6 +128,10 @@ impl OriginArgs {
             tickets: self.tickets.as_deref(),
             note: self.note.as_deref(),
         })
+    }
+
+    fn resolve_git_branches(&self) -> GitBranches {
+        GitBranches::resolve(self.branch.as_deref())
     }
 }
 
@@ -366,6 +374,7 @@ fn provide_all(
     let client = client(config, mode)?
         .with_stream(stream)
         .with_origin(origin.resolve())
+        .with_git_branches(origin.resolve_git_branches())
         .with_annotations(annotations);
     let mut provided = false;
     // Each entry stands alone under best effort: one failed call does not

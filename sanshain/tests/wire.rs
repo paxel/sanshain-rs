@@ -3,8 +3,8 @@
 //! (409, 404, 410, pre-2.0 server) are surfaced.
 
 use sanshain::{
-    Annotation, AnnotationScope, ApiType, Client, Config, Endpoint, Error, Origin, ProvideEntry,
-    RequireEntry, RequireFormat, Stability, Stream,
+    Annotation, AnnotationScope, ApiType, Client, Config, Endpoint, Error, GitBranches, Origin,
+    ProvideEntry, RequireEntry, RequireFormat, Stability, Stream, git_head,
 };
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -1428,4 +1428,354 @@ fn another_400_on_an_annotated_require_is_reported_as_before() {
         "require failed (400): annotation 'jenkins': value must not be blank"
     );
     assert_eq!(joined_requests(handle).len(), 2);
+}
+
+// --- git branches and the require-set hash (Sanshain Service 2.18.0) ---
+
+fn branches() -> GitBranches {
+    GitBranches {
+        branch: Some("feature/users".to_string()),
+        target_branch: Some("main".to_string()),
+    }
+}
+
+/// What a service before 2.18.0 answers a field it does not know.
+fn refused(status_line: &str, field: &str) -> String {
+    http_response(
+        status_line,
+        "text/plain; charset=utf-8",
+        &format!(
+            "Failed to deserialize: unknown field `{field}`, expected one of `producername`, `version`"
+        ),
+    )
+}
+
+#[test]
+fn a_provide_sends_the_git_branches_beside_the_origin() {
+    let (url, handle) = mock_server(vec![accepted_response()]);
+    let client = Client::new(url.as_str(), None)
+        .with_origin(origin())
+        .with_git_branches(branches());
+    let entry = spec_entry("branches_provide", ApiType::OpenApi);
+    if let Err(err) = client.provide("orders-service", &entry, Stability::Snapshot) {
+        panic!("provide failed: {err}");
+    }
+    let body = json_body(&joined_requests(handle)[0]);
+    assert_eq!(body["git_branch"], "feature/users");
+    assert_eq!(body["git_target_branch"], "main");
+    assert_eq!(body["note"], "Adds users");
+}
+
+#[test]
+fn a_provide_refused_for_its_branches_is_repeated_without_them_keeping_the_origin() {
+    for field in ["git_branch", "git_target_branch"] {
+        let (url, handle) = mock_server(vec![
+            refused("422 Unprocessable Entity", field),
+            accepted_response(),
+        ]);
+        let client = Client::new(url.as_str(), None)
+            .with_origin(origin())
+            .with_git_branches(branches());
+        let entry = spec_entry("branches_refused", ApiType::OpenApi);
+        if let Err(err) = client.provide("orders-service", &entry, Stability::Snapshot) {
+            panic!("provide failed: {err}");
+        }
+        let requests = joined_requests(handle);
+        assert_eq!(requests.len(), 2, "{field}: {requests:?}");
+        assert_eq!(json_body(&requests[0])["git_branch"], "feature/users");
+        let retried = json_body(&requests[1]);
+        assert!(retried.get("git_branch").is_none(), "{field}: {retried}");
+        assert!(
+            retried.get("git_target_branch").is_none(),
+            "{field}: {retried}"
+        );
+        assert_eq!(retried["note"], "Adds users", "{field}");
+    }
+}
+
+#[test]
+fn a_2_8_service_refusing_branches_origin_and_annotations_gets_the_bare_provide() {
+    let (url, handle) = mock_server(vec![
+        refused("422 Unprocessable Entity", "git_branch"),
+        refused("422 Unprocessable Entity", "note"),
+        refused("422 Unprocessable Entity", "annotations"),
+        accepted_response(),
+    ]);
+    let client = Client::new(url.as_str(), None)
+        .with_origin(origin())
+        .with_git_branches(branches())
+        .with_annotations(annotations());
+    let entry = spec_entry("branches_2_8", ApiType::OpenApi);
+    if let Err(err) = client.provide("orders-service", &entry, Stability::Snapshot) {
+        panic!("provide failed: {err}");
+    }
+    let requests = joined_requests(handle);
+    assert_eq!(requests.len(), 4, "{requests:?}");
+    let last = json_body(&requests[3]);
+    for gone in ["git_branch", "git_target_branch", "note", "annotations"] {
+        assert!(last.get(gone).is_none(), "{gone}: {last}");
+    }
+}
+
+#[test]
+fn a_provide_without_branches_sends_no_branch_field() {
+    let (url, handle) = mock_server(vec![accepted_response()]);
+    let client = Client::new(url.as_str(), None).with_git_branches(GitBranches::default());
+    let entry = spec_entry("branches_none", ApiType::OpenApi);
+    if let Err(err) = client.provide("orders-service", &entry, Stability::Snapshot) {
+        panic!("provide failed: {err}");
+    }
+    let body = body_of(&joined_requests(handle)[0]).to_string();
+    assert!(!body.contains("git_"), "{body}");
+}
+
+const HASH: &str = "9ec074b7c58fcb5bf4dae1e12d285a617adf3310785b31d33ac4e0820afa35ca";
+
+#[test]
+fn every_require_sends_the_requires_hash() {
+    let (url, handle) = mock_server(vec![snippet(), snippet()]);
+    let client = Client::new(url.as_str(), None).with_requires_hash(Some(HASH.to_string()));
+    for entry in [
+        single_require_entry("hash_single"),
+        bundle_require_entry("hash_bundle"),
+    ] {
+        if let Err(err) = client.require("gateway-service", &entry) {
+            panic!("require failed: {err}");
+        }
+    }
+    let requests = joined_requests(handle);
+    assert_eq!(
+        query_param(request_line(&requests[0]), "requires_hash").as_deref(),
+        Some(HASH)
+    );
+    assert!(!request_line(&requests[1]).contains("requires_hash"));
+    assert_eq!(json_body(&requests[1])["requires_hash"], HASH);
+}
+
+#[test]
+fn without_a_hash_no_require_sends_one() {
+    let (url, handle) = mock_server(vec![snippet(), snippet()]);
+    let client = Client::new(url.as_str(), None).with_requires_hash(None);
+    for entry in [
+        single_require_entry("hash_none_single"),
+        bundle_require_entry("hash_none_bundle"),
+    ] {
+        if let Err(err) = client.require("gateway-service", &entry) {
+            panic!("require failed: {err}");
+        }
+    }
+    for request in joined_requests(handle) {
+        assert!(!request.contains("requires_hash"), "{request}");
+    }
+}
+
+#[test]
+fn a_refused_hash_is_dropped_for_the_rest_of_the_run() {
+    // Once refused on the single route, neither route sends it again.
+    let (url, handle) = mock_server(vec![
+        refused("400 Bad Request", "requires_hash"),
+        snippet(),
+        snippet(),
+        snippet(),
+    ]);
+    let client = Client::new(url.as_str(), None).with_requires_hash(Some(HASH.to_string()));
+    for entry in [
+        single_require_entry("hash_refused_single"),
+        single_require_entry("hash_refused_single_again"),
+        bundle_require_entry("hash_refused_bundle"),
+    ] {
+        if let Err(err) = client.require("gateway-service", &entry) {
+            panic!("require failed: {err}");
+        }
+    }
+    let requests = joined_requests(handle);
+    assert_eq!(requests.len(), 4, "{requests:?}");
+    assert!(query_param(request_line(&requests[0]), "requires_hash").is_some());
+    for request in &requests[1..] {
+        assert!(!request.contains("requires_hash"), "{request}");
+    }
+}
+
+#[test]
+fn a_bundle_refused_for_its_hash_is_repeated_without_it_keeping_the_annotations() {
+    let (url, handle) = mock_server(vec![
+        refused("422 Unprocessable Entity", "requires_hash"),
+        snippet(),
+    ]);
+    let client = Client::new(url.as_str(), None)
+        .with_annotations(annotations())
+        .with_requires_hash(Some(HASH.to_string()));
+    if let Err(err) = client.require("gateway-service", &bundle_require_entry("hash_bundle_422")) {
+        panic!("require failed: {err}");
+    }
+    let requests = joined_requests(handle);
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(json_body(&requests[0])["requires_hash"], HASH);
+    let retried = json_body(&requests[1]);
+    assert!(retried.get("requires_hash").is_none(), "{retried}");
+    assert_eq!(retried["annotations"], system_scope_json());
+}
+
+#[test]
+fn a_2_12_service_refusing_annotations_and_hash_gets_the_bare_require() {
+    let (url, handle) = mock_server(vec![
+        refused("400 Bad Request", "annotations"),
+        refused("400 Bad Request", "requires_hash"),
+        snippet(),
+    ]);
+    let client = Client::new(url.as_str(), None)
+        .with_annotations(annotations())
+        .with_requires_hash(Some(HASH.to_string()));
+    if let Err(err) = client.require("gateway-service", &single_require_entry("hash_2_12")) {
+        panic!("require failed: {err}");
+    }
+    let requests = joined_requests(handle);
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    let first = request_line(&requests[0]);
+    assert!(query_param(first, "annotations").is_some(), "{first}");
+    assert!(query_param(first, "requires_hash").is_some(), "{first}");
+    let second = request_line(&requests[1]);
+    assert!(query_param(second, "annotations").is_none(), "{second}");
+    assert!(query_param(second, "requires_hash").is_some(), "{second}");
+    let last = request_line(&requests[2]);
+    assert!(query_param(last, "annotations").is_none(), "{last}");
+    assert!(query_param(last, "requires_hash").is_none(), "{last}");
+}
+
+#[test]
+fn another_400_on_a_hashed_require_is_reported_as_before() {
+    let (url, handle) = mock_server(vec![
+        http_response(
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            "unknown field `colour`, expected one of `requires_hash`",
+        ),
+        version_response("2.18.0"),
+    ]);
+    let client = Client::new(url.as_str(), None).with_requires_hash(Some(HASH.to_string()));
+    let message = match client.require("gateway-service", &single_require_entry("hash_400")) {
+        Err(err) => err.to_string(),
+        Ok(_) => panic!("expected the require to fail"),
+    };
+    assert!(message.starts_with("require failed (400)"), "{message}");
+    assert_eq!(joined_requests(handle).len(), 2);
+}
+
+#[test]
+fn from_config_sends_the_hash_of_the_requires_section() {
+    let (url, handle) = mock_server(vec![snippet()]);
+    let yaml = format!(
+        "serviceName: gateway-service\nsanshainUrl: {url}\nrequires:\n  - serviceName: orders\n    version: 2.5.0\n    outputDirectory: {out}\n    endpoints: [{{ method: GET, path: /orders }}]\n  - serviceName: billing\n    version: 1.0.0\n    outputDirectory: {out}\n    endpoints: [{{ method: POST, path: /invoices }}]\n",
+        out = test_dir("hash_from_config").display()
+    );
+    let config = match Config::from_yaml_str(&yaml) {
+        Ok(config) => config,
+        Err(err) => panic!("config does not load: {err}"),
+    };
+    let client = match Client::from_config(&config) {
+        Ok(client) => client,
+        Err(err) => panic!("no client: {err}"),
+    };
+    if let Err(err) = client.require("gateway-service", &config.requires[0]) {
+        panic!("require failed: {err}");
+    }
+    let requests = joined_requests(handle);
+    assert_eq!(
+        query_param(request_line(&requests[0]), "requires_hash").as_deref(),
+        Some(HASH)
+    );
+}
+
+/// A fresh, empty folder for a git `HEAD` test.
+fn git_dir(name: &str) -> PathBuf {
+    let dir = test_dir(&format!("git_head/{name}"));
+    if let Err(err) = std::fs::remove_dir_all(&dir) {
+        panic!("failed to clear {}: {err}", dir.display());
+    }
+    test_dir(&format!("git_head/{name}"))
+}
+
+fn write_file(path: &std::path::Path, content: &str) {
+    if let Some(parent) = path.parent()
+        && let Err(err) = std::fs::create_dir_all(parent)
+    {
+        panic!("failed to create {}: {err}", parent.display());
+    }
+    if let Err(err) = std::fs::write(path, content) {
+        panic!("failed to write {}: {err}", path.display());
+    }
+}
+
+#[test]
+fn git_head_reads_the_checked_out_branch_from_the_work_tree_or_a_parent() {
+    let repo = git_dir("plain");
+    write_file(&repo.join(".git/HEAD"), "ref: refs/heads/feature/users\n");
+    let nested = repo.join("crates/api");
+    if let Err(err) = std::fs::create_dir_all(&nested) {
+        panic!("failed to create {}: {err}", nested.display());
+    }
+    assert_eq!(git_head(&repo).as_deref(), Some("feature/users"));
+    assert_eq!(git_head(&nested).as_deref(), Some("feature/users"));
+}
+
+#[test]
+fn git_head_names_no_branch_for_a_detached_or_unreadable_head() {
+    let detached = git_dir("detached");
+    write_file(
+        &detached.join(".git/HEAD"),
+        "0123456789abcdef0123456789abcdef01234567\n",
+    );
+    assert_eq!(git_head(&detached), None);
+    let empty_ref = git_dir("empty_ref");
+    write_file(&empty_ref.join(".git/HEAD"), "ref: refs/heads/   \n");
+    assert_eq!(git_head(&empty_ref), None);
+    let no_head = git_dir("no_head");
+    if let Err(err) = std::fs::create_dir_all(no_head.join(".git")) {
+        panic!("failed to create .git: {err}");
+    }
+    assert_eq!(git_head(&no_head), None);
+}
+
+#[test]
+fn git_head_follows_the_gitdir_line_of_a_git_file() {
+    let root = git_dir("linked");
+    write_file(
+        &root.join("main/.git/worktrees/wt/HEAD"),
+        "ref: refs/heads/hotfix\n",
+    );
+    let relative = root.join("wt");
+    write_file(
+        &relative.join(".git"),
+        "gitdir: ../main/.git/worktrees/wt\n",
+    );
+    assert_eq!(git_head(&relative).as_deref(), Some("hotfix"));
+    let absolute = root.join("wt_absolute");
+    write_file(
+        &absolute.join(".git"),
+        &format!(
+            "gitdir: {}\n",
+            root.join("main/.git/worktrees/wt").display()
+        ),
+    );
+    assert_eq!(git_head(&absolute).as_deref(), Some("hotfix"));
+    let broken = root.join("broken");
+    write_file(&broken.join(".git"), "not a gitdir line\n");
+    assert_eq!(git_head(&broken), None);
+}
+
+#[test]
+fn git_head_outside_a_repository_names_no_branch() {
+    let outside = std::env::temp_dir().join(format!("sanshain-no-git-{}", std::process::id()));
+    if let Err(err) = std::fs::create_dir_all(&outside) {
+        panic!("failed to create {}: {err}", outside.display());
+    }
+    let found = git_head(&outside);
+    let _ = std::fs::remove_dir_all(&outside);
+    // Only a temp directory that itself sits in a repository would name one.
+    if std::env::temp_dir()
+        .ancestors()
+        .all(|dir| !dir.join(".git").exists())
+    {
+        assert_eq!(found, None);
+    }
 }
