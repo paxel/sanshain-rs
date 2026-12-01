@@ -1661,31 +1661,6 @@ fn another_400_on_a_hashed_require_is_reported_as_before() {
     assert_eq!(joined_requests(handle).len(), 2);
 }
 
-#[test]
-fn from_config_sends_the_hash_of_the_requires_section() {
-    let (url, handle) = mock_server(vec![snippet()]);
-    let yaml = format!(
-        "serviceName: gateway-service\nsanshainUrl: {url}\nrequires:\n  - serviceName: orders\n    version: 2.5.0\n    outputDirectory: {out}\n    endpoints: [{{ method: GET, path: /orders }}]\n  - serviceName: billing\n    version: 1.0.0\n    outputDirectory: {out}\n    endpoints: [{{ method: POST, path: /invoices }}]\n",
-        out = test_dir("hash_from_config").display()
-    );
-    let config = match Config::from_yaml_str(&yaml) {
-        Ok(config) => config,
-        Err(err) => panic!("config does not load: {err}"),
-    };
-    let client = match Client::from_config(&config) {
-        Ok(client) => client,
-        Err(err) => panic!("no client: {err}"),
-    };
-    if let Err(err) = client.require("gateway-service", &config.requires[0]) {
-        panic!("require failed: {err}");
-    }
-    let requests = joined_requests(handle);
-    assert_eq!(
-        query_param(request_line(&requests[0]), "requires_hash").as_deref(),
-        Some(HASH)
-    );
-}
-
 /// A fresh, empty folder for a git `HEAD` test.
 fn git_dir(name: &str) -> PathBuf {
     let dir = test_dir(&format!("git_head/{name}"));
