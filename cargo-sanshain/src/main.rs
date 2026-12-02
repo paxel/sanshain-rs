@@ -1,9 +1,9 @@
 use anyhow::bail;
 use clap::{Parser, Subcommand};
 use sanshain::{
-    Annotation, BEST_EFFORT_ENV_VAR, CONFIG_FILE, Client, Config, GitBranches, Origin, OriginFlags,
-    ProvideEntry, STRICT_ENV_VAR, Stability, Stream, fill_annotations, puzzled_cat,
-    resolve_switch_with,
+    ALERT_CAT, Annotation, BEST_EFFORT_ENV_VAR, CONFIG_FILE, Client, Config, GitBranches, Origin,
+    OriginFlags, ProvideEntry, STRICT_ENV_VAR, Stability, Stream, apply_yaml_moves,
+    fill_annotations, puzzled_cat, resolve_switch_with, yaml_moves,
 };
 
 #[derive(Parser)]
@@ -62,6 +62,11 @@ enum Commands {
         #[command(flatten)]
         sets: SetArgs,
     },
+    /// Move the pinned versions in sanshain.yaml to the newest ones none of
+    /// the required endpoints breaks in, and a deprecated endpoint to its
+    /// named replacement; edits the file, never commits (needs Sanshain
+    /// Service 2.20.0 or later)
+    Upgrade,
 }
 
 /// The values of the `{{NAME}}` placeholders in the annotations of
@@ -276,6 +281,7 @@ fn main() -> anyhow::Result<()> {
         } => provide(&config, &mode, ga, &stream, &origin, &sets),
         Commands::Require { stream, sets } => require(&config, &mode, &stream, &sets),
         Commands::Catalog { stream, sets } => catalog(&config, &mode, &stream, &sets),
+        Commands::Upgrade => upgrade(&config, &mode),
     }
 }
 
@@ -505,6 +511,52 @@ fn require(
             Err(err) => return Err(err),
         }
     }
+    let upgrades = client.take_upgrades();
+    if !upgrades.is_empty() {
+        // Information, not a warning: a strict build does not fail on it.
+        println!("{ALERT_CAT}");
+        for upgrade in upgrades {
+            println!("{upgrade}");
+        }
+    }
+    Ok(())
+}
+
+/// `cargo sanshain upgrade` (sanrs-1012): asks the upgrade plan for every
+/// require and moves sanshain.yaml as text, comments kept. Never commits.
+fn upgrade(config: &Config, mode: &Mode) -> anyhow::Result<()> {
+    if config.requires.is_empty() {
+        println!("Sanshain: {CONFIG_FILE} has no requires to move.");
+        return Ok(());
+    }
+    let client = client(config, mode)?;
+    let Some(plan) = client.upgrade_plan(&config.requires)? else {
+        eprintln!("warning: Sanshain has no upgrade plan (needs 2.20.0); {CONFIG_FILE} unchanged");
+        return Ok(());
+    };
+    let moves = yaml_moves(&plan);
+    if moves.is_empty() {
+        println!("Sanshain: every require is on its newest compatible version.");
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(CONFIG_FILE)?;
+    std::fs::write(CONFIG_FILE, apply_yaml_moves(&text, &moves)?)?;
+    println!("{ALERT_CAT}");
+    for planned in &plan {
+        if let Some(to) = &planned.upgrade {
+            println!("{} {} -> {to}", planned.producername, planned.version);
+            for endpoint in &planned.replaced {
+                println!(
+                    "  {} {} -> {} {}",
+                    endpoint.method,
+                    endpoint.path,
+                    endpoint.replaced_by.method,
+                    endpoint.replaced_by.path
+                );
+            }
+        }
+    }
+    println!("Sanshain: {CONFIG_FILE} changed; review the diff and commit it.");
     Ok(())
 }
 
