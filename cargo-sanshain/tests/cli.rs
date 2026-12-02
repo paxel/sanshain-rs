@@ -1719,3 +1719,87 @@ fn an_older_service_refusing_annotations_is_warned_about_once() {
     assert!(!requests[1].contains("annotations"), "{}", requests[1]);
     assert!(!requests[2].contains("annotations"), "{}", requests[2]);
 }
+
+// --- upgrades (sanrs-1012) ---
+
+#[test]
+fn a_require_prints_the_upgrade_proposal_under_the_alert_cat_even_under_strict() {
+    let dir = project("upgrade_notice");
+    let answer = "HTTP/1.1 200 OK\r\nContent-Type: application/yaml\r\nX-Sanshain-Upgrade: 1.5.0\r\nContent-Length: 15\r\nConnection: close\r\n\r\nopenapi: 3.0.3\n".to_string();
+    let (url, handle) = mock_server(vec![answer]);
+    write(
+        &dir.join("sanshain.yaml"),
+        &format!(
+            "serviceName: demo-service\nsanshainUrl: {url}\nstrict: true\nrequires:\n  - serviceName: user-service\n    version: 1.2.0\n    outputDirectory: out\n    endpoints:\n      - method: GET\n        path: /y\n"
+        ),
+    );
+    let output = run(&dir, &["require"], &[]);
+    assert_success(&output);
+    let out = stdout(&output);
+    assert!(out.contains("( o.o )  !  upgrade available"), "{out}");
+    assert!(
+        out.contains("Sanshain: user-service 1.2.0 -> 1.5.0 breaks none of your endpoints. Run 'cargo sanshain upgrade' to move sanshain.yaml."),
+        "{out}"
+    );
+    drop(joined_requests(handle));
+}
+
+#[test]
+fn upgrade_moves_sanshain_yaml_as_text() {
+    let dir = project("upgrade_moves");
+    let plan = r#"{"plan":[{"producername":"user-service","version":"1.2.0","found":true,"upgrade":"1.4.0","replaced":[{"method":"GET","path":"/y","replaced_by":{"method":"GET","path":"/v2/y"}}]}]}"#;
+    let (url, handle) = mock_server(vec![http_response("200 OK", plan)]);
+    let yaml = format!(
+        "# pins\nserviceName: demo-service\nsanshainUrl: {url}\nrequires:\n  - serviceName: user-service # the users\n    version: 1.2.0\n    outputDirectory: out\n    endpoints:\n      - method: GET\n        path: /y\n"
+    );
+    write(&dir.join("sanshain.yaml"), &yaml);
+    let output = run(&dir, &["upgrade"], &[]);
+    assert_success(&output);
+    let moved = std::fs::read_to_string(dir.join("sanshain.yaml")).unwrap_or_default();
+    assert_eq!(
+        moved,
+        yaml.replace("version: 1.2.0", "version: 1.4.0")
+            .replace("path: /y", "path: /v2/y")
+    );
+    let out = stdout(&output);
+    assert!(out.contains("user-service 1.2.0 -> 1.4.0"), "{out}");
+    assert!(out.contains("  GET /y -> GET /v2/y"), "{out}");
+    let requests = joined_requests(handle);
+    assert!(requests[0].starts_with("POST /upgrade-plan "));
+}
+
+#[test]
+fn upgrade_says_when_nothing_moves_and_an_older_service_leaves_the_file() {
+    let dir = project("upgrade_nothing");
+    let (url, handle) = mock_server(vec![
+        http_response(
+            "200 OK",
+            r#"{"plan":[{"producername":"u","version":"1.2.0","upgrade":null,"replaced":[]}]}"#,
+        ),
+        http_response("404 Not Found", ""),
+    ]);
+    let yaml = format!(
+        "serviceName: demo-service\nsanshainUrl: {url}\nrequires:\n  - serviceName: u\n    version: 1.2.0\n    outputDirectory: out\n    endpoints:\n      - method: GET\n        path: /y\n"
+    );
+    write(&dir.join("sanshain.yaml"), &yaml);
+    let output = run(&dir, &["upgrade"], &[]);
+    assert_success(&output);
+    assert!(stdout(&output).contains("every require is on its newest compatible version"));
+    let output = run(&dir, &["upgrade"], &[]);
+    assert_success(&output);
+    assert!(stderr(&output).contains("has no upgrade plan (needs 2.20.0)"));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("sanshain.yaml")).unwrap_or_default(),
+        yaml
+    );
+    drop(joined_requests(handle));
+
+    let empty = project("upgrade_empty");
+    write(
+        &empty.join("sanshain.yaml"),
+        "serviceName: demo-service\nsanshainUrl: http://127.0.0.1:9\n",
+    );
+    let output = run(&empty, &["upgrade"], &[]);
+    assert_success(&output);
+    assert!(stdout(&output).contains("has no requires to move"));
+}

@@ -2062,27 +2062,7 @@ pub fn apply_yaml_moves(text: &str, moves: &[YamlMove]) -> Result<String> {
         };
         replace_value(&mut lines, first, last, "version", None, &planned.version)?;
         for endpoint in &planned.endpoints {
-            let at = replace_value(
-                &mut lines,
-                first,
-                last,
-                "path",
-                Some(&endpoint.path),
-                &endpoint.replaced_by.path,
-            )?;
-            if !endpoint
-                .method
-                .eq_ignore_ascii_case(&endpoint.replaced_by.method)
-            {
-                replace_method_near(
-                    &mut lines,
-                    first,
-                    last,
-                    at,
-                    &endpoint.method,
-                    &endpoint.replaced_by.method,
-                )?;
-            }
+            replace_endpoint(&mut lines, first, last, endpoint)?;
         }
     }
     Ok(lines.join(newline))
@@ -2193,6 +2173,9 @@ fn replace_value(
 ) -> Result<usize> {
     for i in first..last {
         let Some(line) = lines.get_mut(i) else { break };
+        if is_comment(line) {
+            continue;
+        }
         if let Some((start, end)) = value_span(line, key, old) {
             line.replace_range(start..end, new);
             return Ok(i);
@@ -2205,41 +2188,100 @@ fn replace_value(
     )))
 }
 
-/// The method of the endpoint whose path is on `at`: the same line, else the
-/// lines next to it.
-fn replace_method_near(
-    lines: &mut [String],
+/// Whether a line is a YAML comment.
+fn is_comment(line: &str) -> bool {
+    line.trim_start().starts_with('#')
+}
+
+/// The method of the endpoint whose path starts at `path_start` on line `at`:
+/// within the same `{ … }` on a flow-style line, else within the same list
+/// entry (from its `-` to the next one). As `(line, start, end)`.
+fn endpoint_method_span(
+    lines: &[String],
     first: usize,
     last: usize,
     at: usize,
-    method: &str,
-    new: &str,
+    path_start: usize,
+) -> Option<(usize, usize, usize)> {
+    let line = lines.get(at)?;
+    if let Some(open) = line.get(..path_start)?.rfind('{') {
+        let close = line
+            .get(path_start..)?
+            .find('}')
+            .map_or(line.len(), |c| path_start.saturating_add(c));
+        let (start, end) = value_span(line.get(open..close)?, "method", None)?;
+        return Some((at, open.saturating_add(start), open.saturating_add(end)));
+    }
+    let is_entry = |j: &usize| {
+        lines
+            .get(*j)
+            .is_some_and(|l| l.trim_start().starts_with('-'))
+    };
+    let entry_start = (first..=at).rev().find(is_entry).unwrap_or(first);
+    let entry_end = (at.saturating_add(1)..last).find(is_entry).unwrap_or(last);
+    (entry_start..entry_end).find_map(|j| {
+        let candidate = lines.get(j)?;
+        if is_comment(candidate) {
+            return None;
+        }
+        let (start, end) = value_span(candidate, "method", None)?;
+        Some((j, start, end))
+    })
+}
+
+/// Moves one required endpoint to its replacement: the entry whose path and
+/// method both match, never another endpoint of the same path.
+fn replace_endpoint(
+    lines: &mut [String],
+    first: usize,
+    last: usize,
+    endpoint: &PlannedReplacement,
 ) -> Result<()> {
-    let near = [
-        Some(at),
-        at.checked_sub(1),
-        at.checked_add(1),
-        at.checked_sub(2),
-        at.checked_add(2),
-    ];
-    for i in near.into_iter().flatten() {
-        if i < first || i >= last {
+    for at in first..last {
+        let Some(line) = lines.get(at) else { break };
+        if is_comment(line) {
             continue;
         }
-        let Some(line) = lines.get_mut(i) else {
+        let Some((path_start, path_end)) = value_span(line, "path", Some(&endpoint.path)) else {
             continue;
         };
-        if let Some((start, end)) = value_span(line, "method", None)
-            && line
-                .get(start..end)
-                .is_some_and(|m| m.eq_ignore_ascii_case(method))
-        {
-            line.replace_range(start..end, new);
-            return Ok(());
+        let Some((method_line, method_start, method_end)) =
+            endpoint_method_span(lines, first, last, at, path_start)
+        else {
+            continue;
+        };
+        let matches = lines
+            .get(method_line)
+            .and_then(|l| l.get(method_start..method_end))
+            .is_some_and(|m| m.eq_ignore_ascii_case(&endpoint.method));
+        if !matches {
+            continue;
         }
+        let new_method = &endpoint.replaced_by.method;
+        let change_method = !endpoint.method.eq_ignore_ascii_case(new_method);
+        // The later span first, so the earlier one's offsets still hold.
+        let method_later = method_line > at || (method_line == at && method_start > path_start);
+        if change_method
+            && method_later
+            && let Some(l) = lines.get_mut(method_line)
+        {
+            l.replace_range(method_start..method_end, new_method);
+        }
+        if let Some(l) = lines.get_mut(at) {
+            l.replace_range(path_start..path_end, &endpoint.replaced_by.path);
+        }
+        if change_method
+            && !method_later
+            && let Some(l) = lines.get_mut(method_line)
+        {
+            l.replace_range(method_start..method_end, new_method);
+        }
+        return Ok(());
     }
     Err(Error::Config(format!(
-        "method {method} next to path is not in require {}",
+        "{} {} is not in require {}",
+        endpoint.method,
+        endpoint.path,
         lines.get(first).map(|l| l.trim()).unwrap_or_default()
     )))
 }
@@ -3505,6 +3547,35 @@ requires:
             endpoints: vec![replacement("GET", "/nope", "GET", "/new")],
         }];
         assert!(apply_yaml_moves(crlf, &missing).is_err());
+    }
+
+    #[test]
+    fn yaml_moves_pick_the_endpoint_by_method_and_path_and_skip_comments() {
+        let text = "requires:\n  - serviceName: a\n    # version: 0.0.1\n    version: 1.0.0\n    endpoints:\n      - method: GET\n        path: /orders\n      - method: POST\n        # path: /orders\n        path: /orders\n      - { method: GET, path: /x }\n      - { path: /x, method: PUT }\n";
+        let moves = vec![YamlMove {
+            index: 0,
+            version: "1.1.0".to_string(),
+            endpoints: vec![
+                replacement("POST", "/orders", "PUT", "/v2/orders"),
+                replacement("PUT", "/x", "PATCH", "/y"),
+            ],
+        }];
+        let moved = apply_yaml_moves(text, &moves).unwrap();
+        assert_eq!(
+            moved,
+            text.replace("    version: 1.0.0", "    version: 1.1.0")
+                .replace(
+                    "      - method: POST\n        # path: /orders\n        path: /orders\n",
+                    "      - method: PUT\n        # path: /orders\n        path: /v2/orders\n"
+                )
+                .replace("{ path: /x, method: PUT }", "{ path: /y, method: PATCH }")
+        );
+        let wrong = vec![YamlMove {
+            index: 0,
+            version: "1.1.0".to_string(),
+            endpoints: vec![replacement("DELETE", "/orders", "GET", "/z")],
+        }];
+        assert!(apply_yaml_moves(text, &wrong).is_err());
     }
 
     #[test]
