@@ -1853,3 +1853,17 @@ fn an_older_service_has_no_upgrade_plan() {
     }
     joined_requests(handle);
 }
+
+#[test]
+fn a_failed_upgrade_plan_is_an_error() {
+    let (url, handle) = mock_server(vec![
+        http_response("500 Internal Server Error", "text/plain", "boom"),
+        version_response("2.20.0"),
+    ]);
+    let client = Client::new(url.as_str(), None);
+    match client.upgrade_plan(&[]) {
+        Err(err) => assert!(err.to_string().contains("500"), "{err}"),
+        Ok(plan) => panic!("expected an error, got {plan:?}"),
+    }
+    joined_requests(handle);
+}

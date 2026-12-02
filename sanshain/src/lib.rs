@@ -3579,6 +3579,50 @@ requires:
     }
 
     #[test]
+    fn yaml_moves_leave_lookalike_keys_and_refuse_files_without_the_require() {
+        let text = "requires:\n  - serviceName: a\n    myversion: 9\n    version 1\n    version:\n    version: 1.0.0\n    endpoints: [{ path: /x }, { method: GET, path: /y\nstrict: true\n";
+        let one = |endpoints: Vec<PlannedReplacement>| {
+            vec![YamlMove {
+                index: 0,
+                version: "1.1.0".to_string(),
+                endpoints,
+            }]
+        };
+        let moved = apply_yaml_moves(text, &one(Vec::new())).unwrap();
+        assert!(
+            moved.contains("    myversion: 9\n    version 1\n    version:\n    version: 1.1.0\n"),
+            "{moved}"
+        );
+        assert!(apply_yaml_moves(text, &one(vec![replacement("GET", "/x", "GET", "/z")])).is_err());
+        let moved =
+            apply_yaml_moves(text, &one(vec![replacement("GET", "/y", "POST", "/z")])).unwrap();
+        assert!(moved.contains("{ method: POST, path: /z\n"), "{moved}");
+        assert!(apply_yaml_moves("serviceName: a\n", &one(Vec::new())).is_err());
+        let block = "requires:\n  - serviceName: a\n    version: 1.0.0\n    endpoints:\n      - path: /x\n        # method: POST\n        method: GET\n";
+        let moved =
+            apply_yaml_moves(block, &one(vec![replacement("GET", "/x", "PUT", "/y")])).unwrap();
+        assert!(
+            moved.ends_with("      - path: /y\n        # method: POST\n        method: PUT\n"),
+            "{moved}"
+        );
+    }
+
+    #[test]
+    fn an_upgrade_proposal_reads_as_the_notice() {
+        let proposal = UpgradeProposal {
+            producer: "p".to_string(),
+            version: "1.0.0".to_string(),
+            upgrade: "1.1.0".to_string(),
+        };
+        assert!(
+            proposal
+                .to_string()
+                .starts_with("Sanshain: p 1.0.0 -> 1.1.0 breaks none")
+        );
+        assert_eq!(upgrade_plan_payload(&[]), json!({ "requires": [] }));
+    }
+
+    #[test]
     fn yaml_moves_skip_pins_that_stay() {
         let plan = vec![
             PlannedUpgrade {
