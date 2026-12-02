@@ -507,7 +507,7 @@ fn json_body(request: &str) -> serde_json::Value {
 }
 
 #[test]
-fn catalog_sends_trunk_only_on_a_trunk_build_and_never_a_tag() {
+fn catalog_sends_trunk_on_a_trunk_build_and_the_tag_on_a_tagged_one() {
     let file = catalog_file("catalog_streams");
     let cases = [
         (Stream::Trunk, true),
@@ -539,8 +539,34 @@ fn catalog_sends_trunk_only_on_a_trunk_build_and_never_a_tag() {
         if trunk {
             assert_eq!(payload["trunk"], true);
         }
-        assert!(payload.get("tag").is_none(), "{stream}: {payload}");
+        assert_eq!(
+            payload.get("tag").and_then(|t| t.as_str()),
+            stream.tag(),
+            "{stream}: {payload}"
+        );
     }
+}
+
+#[test]
+fn an_old_service_refusing_the_catalog_tag_gets_the_push_without_it() {
+    let file = catalog_file("catalog_tag_refused");
+    let refused = http_response(
+        "422 Unprocessable Entity",
+        "text/plain",
+        "Failed to deserialize the JSON body into the target type: unknown field `tag`, expected one of `catalog_info_yaml`, `trunk`, `annotations`",
+    );
+    let (url, handle) = mock_server(vec![refused, catalog_ok_response(false)]);
+    let client = Client::new(url.as_str(), None).with_stream(Stream::Tag("R".to_string()));
+    let recorded = match client.catalog("orders-service", &file) {
+        Ok(recorded) => recorded,
+        Err(err) => panic!("catalog failed: {err}"),
+    };
+    assert!(!recorded.trunk);
+    let requests = joined_requests(handle);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(json_body(&requests[0])["tag"], "R");
+    assert!(json_body(&requests[1]).get("tag").is_none());
+    assert!(client.take_warnings().is_empty(), "no strict failure");
 }
 
 #[test]

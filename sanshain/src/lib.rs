@@ -1944,15 +1944,32 @@ fn recorded_by_default() -> bool {
 }
 
 /// Builds the JSON payload for a catalog push. `trunk` appears only for a
-/// trunk build, and a tag never does: the payload denies unknown fields.
-pub(crate) fn catalog_payload(content: &str, stream: &Stream) -> Value {
+/// trunk build, the Sanshain tag (Sanshain Service 2.20.0 keeps the push in
+/// that sanshain-branch) only for a tagged build and while the service has
+/// not refused it.
+pub(crate) fn catalog_payload(content: &str, stream: &Stream, with_tag: bool) -> Value {
     let mut payload = json!({ "catalog_info_yaml": content });
-    if stream.is_trunk()
-        && let Some(map) = payload.as_object_mut()
-    {
-        map.insert("trunk".to_string(), Value::Bool(true));
+    if let Some(map) = payload.as_object_mut() {
+        match stream {
+            Stream::Trunk => {
+                map.insert("trunk".to_string(), Value::Bool(true));
+            }
+            Stream::Tag(tag) if with_tag => {
+                map.insert("tag".to_string(), Value::String(tag.clone()));
+            }
+            _ => {}
+        }
     }
     payload
+}
+
+/// The warning for a service that refuses the catalog push's Sanshain tag.
+pub const CATALOG_TAG_DROPPED_WARNING: &str =
+    "Sanshain Service before 2.20.0 does not take the catalog tag; pushed without it";
+
+/// Whether a refusal names `tag` as the unknown field.
+fn tag_field_refused(body: &str) -> bool {
+    body.contains("unknown field `tag`")
 }
 
 /// Formats a failed catalog push. A `404` means the service predates the
@@ -2512,9 +2529,10 @@ impl Client {
     /// `PUT /catalog/<serviceName>`, so the network graph shows the peripheral
     /// resources the system depends on. Returns what the server recorded.
     ///
-    /// Only a trunk stream is sent (`trunk: true` updates the main graph as
-    /// well as the dev graph); a tag is never sent — the server refuses
-    /// unknown fields. Needs Sanshain Service 2.4.0 or later: an older 2.x
+    /// A trunk stream is sent as `trunk: true` (the main graph as well as the
+    /// dev graph), a tag as `tag` (Sanshain Service 2.20.0 keeps the push in
+    /// that sanshain-branch; an older service refuses the field, and the push
+    /// goes again without it, with a warning). Needs Sanshain Service 2.4.0 or later: an older 2.x
     /// service answers `404`, reported as such. A file Sanshain cannot read
     /// as this project's Component is no error: the answer has
     /// [`CatalogResponse::recorded`] `false` and a warning (see
@@ -2531,13 +2549,30 @@ impl Client {
             self.base_url,
             encode_path_segment(service_name)
         );
-        let sent = self.send_refusable(422, false, |annotations, _| {
-            let mut payload = catalog_payload(&content, &self.stream);
-            if let (Some(map), Some(annotations)) = (payload.as_object_mut(), annotations) {
-                map.insert("annotations".to_string(), annotations.clone());
+        let mut with_tag = self.stream.tag().is_some();
+        let sent = loop {
+            let sent = self.send_refusable(422, false, |annotations, _| {
+                let mut payload = catalog_payload(&content, &self.stream, with_tag);
+                if let (Some(map), Some(annotations)) = (payload.as_object_mut(), annotations) {
+                    map.insert("annotations".to_string(), annotations.clone());
+                }
+                checked(send_json(self.with_auth(self.agent.put(&url)), &payload))
+            });
+            // The refusal arrives read (after a dropped annotation) or not.
+            let refusal = match sent {
+                Err(Failure::Status(422, mut response)) if with_tag => {
+                    self.record_warnings(&response);
+                    body_string(&mut response).unwrap_or_default()
+                }
+                Err(Failure::Answered(422, body)) if with_tag => body,
+                other => break other,
+            };
+            if !tag_field_refused(&refusal) {
+                break Err(Failure::Answered(422, refusal));
             }
-            checked(send_json(self.with_auth(self.agent.put(&url)), &payload))
-        });
+            eprintln!("warning: {CATALOG_TAG_DROPPED_WARNING}");
+            with_tag = false;
+        };
         match sent {
             Ok(mut response) => {
                 self.record_warnings(&response);
@@ -3042,16 +3077,26 @@ requires:
     }
 
     #[test]
-    fn catalog_payload_sends_trunk_only_for_trunk_and_never_a_tag() {
-        let trunk = catalog_payload("kind: Component", &Stream::Trunk);
+    fn catalog_payload_sends_trunk_for_trunk_and_the_tag_for_a_tag() {
+        let trunk = catalog_payload("kind: Component", &Stream::Trunk, true);
         assert_eq!(
             trunk,
             json!({ "catalog_info_yaml": "kind: Component", "trunk": true })
         );
-        let plain = catalog_payload("kind: Component", &Stream::None);
+        let plain = catalog_payload("kind: Component", &Stream::None, true);
         assert_eq!(plain, json!({ "catalog_info_yaml": "kind: Component" }));
-        let tagged = catalog_payload("kind: Component", &Stream::Tag("R".to_string()));
-        assert_eq!(tagged, json!({ "catalog_info_yaml": "kind: Component" }));
+        let tag = Stream::Tag("R".to_string());
+        let tagged = catalog_payload("kind: Component", &tag, true);
+        assert_eq!(
+            tagged,
+            json!({ "catalog_info_yaml": "kind: Component", "tag": "R" })
+        );
+        let refused = catalog_payload("kind: Component", &tag, false);
+        assert_eq!(refused, json!({ "catalog_info_yaml": "kind: Component" }));
+        assert!(tag_field_refused(
+            "unknown field `tag`, expected one of `catalog_info_yaml`, `trunk`"
+        ));
+        assert!(!tag_field_refused("unknown field `tags`"));
     }
 
     #[test]
