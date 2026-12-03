@@ -1943,16 +1943,376 @@ fn recorded_by_default() -> bool {
     true
 }
 
+/// The header a require answer names a newer compatible version in.
+pub const UPGRADE_HEADER: &str = "x-sanshain-upgrade";
+
+/// The alert cat (sanrs-1012), printed once before the upgrade notices of a
+/// run and before what `cargo sanshain upgrade` moves.
+pub const ALERT_CAT: &str = " /\\_/\\   !\n( o.o )  !  upgrade available\n > ^ <   !";
+
+/// A newer version a require could move to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpgradeProposal {
+    pub producer: String,
+    pub version: String,
+    pub upgrade: String,
+}
+
+impl std::fmt::Display for UpgradeProposal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Sanshain: {} {} -> {} breaks none of your endpoints. Run 'cargo sanshain upgrade' to move sanshain.yaml.",
+            self.producer, self.version, self.upgrade
+        )
+    }
+}
+
+/// One endpoint as the upgrade plan names it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PlannedEndpoint {
+    pub method: String,
+    pub path: String,
+}
+
+/// A required endpoint that moves to its replacement.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PlannedReplacement {
+    pub method: String,
+    pub path: String,
+    pub replaced_by: PlannedEndpoint,
+}
+
+/// What one require can move to (Sanshain Service 2.20.0).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PlannedUpgrade {
+    pub producername: String,
+    pub version: String,
+    #[serde(default)]
+    pub found: bool,
+    #[serde(default)]
+    pub upgrade: Option<String>,
+    #[serde(default)]
+    pub replaced: Vec<PlannedReplacement>,
+}
+
+#[derive(Deserialize)]
+struct UpgradePlanAnswer {
+    plan: Vec<PlannedUpgrade>,
+}
+
+/// The upgrade plan request: every require, in order.
+pub(crate) fn upgrade_plan_payload(requires: &[RequireEntry]) -> Value {
+    let requires: Vec<Value> = requires
+        .iter()
+        .map(|entry| {
+            json!({
+                "producername": entry.service_name,
+                "api_type": entry.api_type.as_str(),
+                "version": entry.version,
+                "endpoints": entry
+                    .endpoints
+                    .iter()
+                    .map(|e| json!({ "method": e.method, "path": e.path }))
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    json!({ "requires": requires })
+}
+
+/// A require of `sanshain.yaml` that moves: its index in `requires`, the new
+/// version and the endpoints that move to their replacement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YamlMove {
+    pub index: usize,
+    pub version: String,
+    pub endpoints: Vec<PlannedReplacement>,
+}
+
+/// The moves of an upgrade plan, by the index of each require.
+pub fn yaml_moves(plan: &[PlannedUpgrade]) -> Vec<YamlMove> {
+    plan.iter()
+        .enumerate()
+        .filter_map(|(index, planned)| {
+            Some(YamlMove {
+                index,
+                version: planned.upgrade.clone()?,
+                endpoints: planned.replaced.clone(),
+            })
+        })
+        .collect()
+}
+
+/// `sanshain.yaml`'s text with the moves applied (sanrs-1012): only the
+/// values change, the comments, the order and the formatting stay.
+pub fn apply_yaml_moves(text: &str, moves: &[YamlMove]) -> Result<String> {
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = text
+        .split('\n')
+        .map(|l| l.trim_end_matches('\r').to_string())
+        .collect();
+    let items = require_items(&lines);
+    for planned in moves {
+        let Some(&(first, last)) = items.get(planned.index) else {
+            return Err(Error::Config(format!(
+                "require {} is not in sanshain.yaml",
+                planned.index.saturating_add(1)
+            )));
+        };
+        replace_value(&mut lines, first, last, "version", None, &planned.version)?;
+        for endpoint in &planned.endpoints {
+            replace_endpoint(&mut lines, first, last, endpoint)?;
+        }
+    }
+    Ok(lines.join(newline))
+}
+
+/// Whether a line opens a top-level key (`name:` at column 0).
+fn is_top_level_key(line: &str) -> bool {
+    line.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && line.split_once(':').is_some_and(|(key, _)| {
+            key.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        })
+}
+
+/// The `(first, last)` line ranges of the items of the top-level `requires`.
+fn require_items(lines: &[String]) -> Vec<(usize, usize)> {
+    let Some(start) = lines
+        .iter()
+        .position(|l| is_top_level_key(l) && l.starts_with("requires"))
+        .map(|i| i.saturating_add(1))
+    else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    let mut item_indent: Option<usize> = None;
+    let mut current: Option<usize> = None;
+    let mut end = lines.len();
+    for (i, line) in lines.iter().enumerate().skip(start) {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if is_top_level_key(line) {
+            end = i;
+            break;
+        }
+        if trimmed.starts_with('-') {
+            let indent = line.len().saturating_sub(trimmed.len());
+            let expected = *item_indent.get_or_insert(indent);
+            if indent == expected
+                && let Some(open) = current.replace(i)
+            {
+                items.push((open, i));
+            }
+        }
+    }
+    if let Some(open) = current {
+        items.push((open, end));
+    }
+    items
+}
+
+/// Where the value of `key:` starts on a line, and where it ends (a quote,
+/// a space, a comma, a closing brace or a comment). With `old`, only that
+/// literal value counts.
+fn value_span(line: &str, key: &str, old: Option<&str>) -> Option<(usize, usize)> {
+    let mut from = 0;
+    while let Some(found) = line.get(from..)?.find(key) {
+        let at = from.saturating_add(found);
+        from = at.saturating_add(key.len());
+        let boundary = at == 0
+            || line
+                .get(..at)
+                .and_then(|before| before.chars().last())
+                .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '_');
+        let rest = line.get(from..)?;
+        let Some(after_colon) = rest.trim_start().strip_prefix(':') else {
+            continue;
+        };
+        if !boundary {
+            continue;
+        }
+        let value = after_colon.trim_start();
+        let value = value.strip_prefix(['"', '\'']).unwrap_or(value);
+        let start = line.len().saturating_sub(value.len());
+        let length = match old {
+            Some(old) => {
+                if !value.starts_with(old) {
+                    continue;
+                }
+                let next = value.get(old.len()..).and_then(|v| v.chars().next());
+                if next.is_some_and(|c| !matches!(c, '"' | '\'' | ' ' | ',' | '}' | '#' | '\t')) {
+                    continue;
+                }
+                old.len()
+            }
+            None => value
+                .find(['"', '\'', ' ', ',', '}', '#', '\t'])
+                .unwrap_or(value.len()),
+        };
+        if length == 0 {
+            continue;
+        }
+        return Some((start, start.saturating_add(length)));
+    }
+    None
+}
+
+fn replace_value(
+    lines: &mut [String],
+    first: usize,
+    last: usize,
+    key: &str,
+    old: Option<&str>,
+    new: &str,
+) -> Result<usize> {
+    for i in first..last {
+        let Some(line) = lines.get_mut(i) else { break };
+        if is_comment(line) {
+            continue;
+        }
+        if let Some((start, end)) = value_span(line, key, old) {
+            line.replace_range(start..end, new);
+            return Ok(i);
+        }
+    }
+    Err(Error::Config(format!(
+        "{key}{} is not in require {}",
+        old.map(|o| format!(" {o}")).unwrap_or_default(),
+        lines.get(first).map(|l| l.trim()).unwrap_or_default()
+    )))
+}
+
+/// Whether a line is a YAML comment.
+fn is_comment(line: &str) -> bool {
+    line.trim_start().starts_with('#')
+}
+
+/// The method of the endpoint whose path starts at `path_start` on line `at`:
+/// within the same `{ … }` on a flow-style line, else within the same list
+/// entry (from its `-` to the next one). As `(line, start, end)`.
+fn endpoint_method_span(
+    lines: &[String],
+    first: usize,
+    last: usize,
+    at: usize,
+    path_start: usize,
+) -> Option<(usize, usize, usize)> {
+    let line = lines.get(at)?;
+    if let Some(open) = line.get(..path_start)?.rfind('{') {
+        let close = line
+            .get(path_start..)?
+            .find('}')
+            .map_or(line.len(), |c| path_start.saturating_add(c));
+        let (start, end) = value_span(line.get(open..close)?, "method", None)?;
+        return Some((at, open.saturating_add(start), open.saturating_add(end)));
+    }
+    let is_entry = |j: &usize| {
+        lines
+            .get(*j)
+            .is_some_and(|l| l.trim_start().starts_with('-'))
+    };
+    let entry_start = (first..=at).rev().find(is_entry).unwrap_or(first);
+    let entry_end = (at.saturating_add(1)..last).find(is_entry).unwrap_or(last);
+    (entry_start..entry_end).find_map(|j| {
+        let candidate = lines.get(j)?;
+        if is_comment(candidate) {
+            return None;
+        }
+        let (start, end) = value_span(candidate, "method", None)?;
+        Some((j, start, end))
+    })
+}
+
+/// Moves one required endpoint to its replacement: the entry whose path and
+/// method both match, never another endpoint of the same path.
+fn replace_endpoint(
+    lines: &mut [String],
+    first: usize,
+    last: usize,
+    endpoint: &PlannedReplacement,
+) -> Result<()> {
+    for at in first..last {
+        let Some(line) = lines.get(at) else { break };
+        if is_comment(line) {
+            continue;
+        }
+        let Some((path_start, path_end)) = value_span(line, "path", Some(&endpoint.path)) else {
+            continue;
+        };
+        let Some((method_line, method_start, method_end)) =
+            endpoint_method_span(lines, first, last, at, path_start)
+        else {
+            continue;
+        };
+        let matches = lines
+            .get(method_line)
+            .and_then(|l| l.get(method_start..method_end))
+            .is_some_and(|m| m.eq_ignore_ascii_case(&endpoint.method));
+        if !matches {
+            continue;
+        }
+        let new_method = &endpoint.replaced_by.method;
+        let change_method = !endpoint.method.eq_ignore_ascii_case(new_method);
+        // The later span first, so the earlier one's offsets still hold.
+        let method_later = method_line > at || (method_line == at && method_start > path_start);
+        if change_method
+            && method_later
+            && let Some(l) = lines.get_mut(method_line)
+        {
+            l.replace_range(method_start..method_end, new_method);
+        }
+        if let Some(l) = lines.get_mut(at) {
+            l.replace_range(path_start..path_end, &endpoint.replaced_by.path);
+        }
+        if change_method
+            && !method_later
+            && let Some(l) = lines.get_mut(method_line)
+        {
+            l.replace_range(method_start..method_end, new_method);
+        }
+        return Ok(());
+    }
+    Err(Error::Config(format!(
+        "{} {} is not in require {}",
+        endpoint.method,
+        endpoint.path,
+        lines.get(first).map(|l| l.trim()).unwrap_or_default()
+    )))
+}
+
 /// Builds the JSON payload for a catalog push. `trunk` appears only for a
-/// trunk build, and a tag never does: the payload denies unknown fields.
-pub(crate) fn catalog_payload(content: &str, stream: &Stream) -> Value {
+/// trunk build, the Sanshain tag (Sanshain Service 2.20.0 keeps the push in
+/// that sanshain-branch) only for a tagged build and while the service has
+/// not refused it.
+pub(crate) fn catalog_payload(content: &str, stream: &Stream, with_tag: bool) -> Value {
     let mut payload = json!({ "catalog_info_yaml": content });
-    if stream.is_trunk()
-        && let Some(map) = payload.as_object_mut()
-    {
-        map.insert("trunk".to_string(), Value::Bool(true));
+    if let Some(map) = payload.as_object_mut() {
+        match stream {
+            Stream::Trunk => {
+                map.insert("trunk".to_string(), Value::Bool(true));
+            }
+            Stream::Tag(tag) if with_tag => {
+                map.insert("tag".to_string(), Value::String(tag.clone()));
+            }
+            _ => {}
+        }
     }
     payload
+}
+
+/// The warning for a service that refuses the catalog push's Sanshain tag.
+pub const CATALOG_TAG_DROPPED_WARNING: &str =
+    "Sanshain Service before 2.20.0 does not take the catalog tag; pushed without it";
+
+/// Whether a refusal names `tag` as the unknown field.
+fn tag_field_refused(body: &str) -> bool {
+    body.contains("unknown field `tag`")
 }
 
 /// Formats a failed catalog push. A `404` means the service predates the
@@ -2021,6 +2381,8 @@ pub struct Client {
     requires_hash_refused: AtomicBool,
     /// Every [`WARNING_HEADER`] value received and not yet taken.
     warnings: Mutex<Vec<String>>,
+    /// `X-Sanshain-Upgrade` proposals of this client's requires (sanrs-1012).
+    upgrades: Mutex<Vec<UpgradeProposal>>,
     agent: ureq::Agent,
 }
 
@@ -2163,6 +2525,7 @@ impl Client {
             requires_hash: None,
             requires_hash_refused: AtomicBool::new(false),
             warnings: Mutex::new(Vec::new()),
+            upgrades: Mutex::new(Vec::new()),
             agent: agent(),
         }
     }
@@ -2319,6 +2682,53 @@ impl Client {
     fn lock_warnings(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
         // A panic elsewhere cannot leave a Vec<String> half-written.
         self.warnings.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keeps a require answer's `X-Sanshain-Upgrade`: a newer version none
+    /// of the required endpoints breaks in. Information, never a warning.
+    fn record_upgrade(&self, response: &Response, entry: &RequireEntry) {
+        let Some(upgrade) = response
+            .headers()
+            .get(UPGRADE_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        else {
+            return;
+        };
+        self.upgrades
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(UpgradeProposal {
+                producer: entry.service_name.clone(),
+                version: entry.version.clone(),
+                upgrade: upgrade.to_string(),
+            });
+    }
+
+    /// Every upgrade proposal since the last call of this, in order.
+    pub fn take_upgrades(&self) -> Vec<UpgradeProposal> {
+        std::mem::take(&mut *self.upgrades.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Asks Sanshain Service 2.20.0's upgrade plan: per require the newest
+    /// version none of its endpoints breaks in, and the replacements to
+    /// follow. Records nothing. `None` when the service has no upgrade plan
+    /// (before 2.20.0).
+    pub fn upgrade_plan(&self, requires: &[RequireEntry]) -> Result<Option<Vec<PlannedUpgrade>>> {
+        let url = format!("{}/upgrade-plan", self.base_url);
+        let payload = upgrade_plan_payload(requires);
+        match checked(send_json(self.with_auth(self.agent.post(&url)), &payload)) {
+            Ok(mut response) => {
+                self.record_warnings(&response);
+                let answer: UpgradePlanAnswer = body_json(&mut response)?;
+                Ok(Some(answer.plan))
+            }
+            Err(Failure::Status(404, _)) => Ok(None),
+            Err(err) => Err(self.map_failure(err, |status, body, _| {
+                format!("upgrade plan failed ({status}): {body}")
+            })),
+        }
     }
 
     /// Keeps the response's warnings — read before the body consumes it.
@@ -2480,6 +2890,7 @@ impl Client {
         match result {
             Ok(mut response) => {
                 self.record_warnings(&response);
+                self.record_upgrade(&response, entry);
                 let body = body_string(&mut response)?;
                 // Checked before anything is written: an older service that
                 // ignored `format` must not leave AsyncAPI where the build
@@ -2512,9 +2923,10 @@ impl Client {
     /// `PUT /catalog/<serviceName>`, so the network graph shows the peripheral
     /// resources the system depends on. Returns what the server recorded.
     ///
-    /// Only a trunk stream is sent (`trunk: true` updates the main graph as
-    /// well as the dev graph); a tag is never sent — the server refuses
-    /// unknown fields. Needs Sanshain Service 2.4.0 or later: an older 2.x
+    /// A trunk stream is sent as `trunk: true` (the main graph as well as the
+    /// dev graph), a tag as `tag` (Sanshain Service 2.20.0 keeps the push in
+    /// that sanshain-branch; an older service refuses the field, and the push
+    /// goes again without it, with a warning). Needs Sanshain Service 2.4.0 or later: an older 2.x
     /// service answers `404`, reported as such. A file Sanshain cannot read
     /// as this project's Component is no error: the answer has
     /// [`CatalogResponse::recorded`] `false` and a warning (see
@@ -2531,13 +2943,30 @@ impl Client {
             self.base_url,
             encode_path_segment(service_name)
         );
-        let sent = self.send_refusable(422, false, |annotations, _| {
-            let mut payload = catalog_payload(&content, &self.stream);
-            if let (Some(map), Some(annotations)) = (payload.as_object_mut(), annotations) {
-                map.insert("annotations".to_string(), annotations.clone());
+        let mut with_tag = self.stream.tag().is_some();
+        let sent = loop {
+            let sent = self.send_refusable(422, false, |annotations, _| {
+                let mut payload = catalog_payload(&content, &self.stream, with_tag);
+                if let (Some(map), Some(annotations)) = (payload.as_object_mut(), annotations) {
+                    map.insert("annotations".to_string(), annotations.clone());
+                }
+                checked(send_json(self.with_auth(self.agent.put(&url)), &payload))
+            });
+            // The refusal arrives read (after a dropped annotation) or not.
+            let refusal = match sent {
+                Err(Failure::Status(422, mut response)) if with_tag => {
+                    self.record_warnings(&response);
+                    body_string(&mut response).unwrap_or_default()
+                }
+                Err(Failure::Answered(422, body)) if with_tag => body,
+                other => break other,
+            };
+            if !tag_field_refused(&refusal) {
+                break Err(Failure::Answered(422, refusal));
             }
-            checked(send_json(self.with_auth(self.agent.put(&url)), &payload))
-        });
+            eprintln!("warning: {CATALOG_TAG_DROPPED_WARNING}");
+            with_tag = false;
+        };
         match sent {
             Ok(mut response) => {
                 self.record_warnings(&response);
@@ -3041,17 +3470,207 @@ requires:
         }
     }
 
+    const PINS: &str = "# the pins\nserviceName: shop\nrequires:\n  - serviceName: orders   # the order API\n    version: \"1.0.0\"\n    outputDirectory: gen\n    endpoints:\n      - method: GET\n        path: /v1/orders\n      - { method: GET, path: \"/v1/orders/{id}\" }\n  - serviceName: billing\n    version: 2.0.0\n    outputDirectory: gen\n    endpoints: [{ method: POST, path: /invoices }]\n";
+
+    fn replacement(method: &str, path: &str, to_method: &str, to_path: &str) -> PlannedReplacement {
+        PlannedReplacement {
+            method: method.to_string(),
+            path: path.to_string(),
+            replaced_by: PlannedEndpoint {
+                method: to_method.to_string(),
+                path: to_path.to_string(),
+            },
+        }
+    }
+
     #[test]
-    fn catalog_payload_sends_trunk_only_for_trunk_and_never_a_tag() {
-        let trunk = catalog_payload("kind: Component", &Stream::Trunk);
+    fn yaml_moves_change_only_the_values_and_keep_comments_and_quotes() {
+        let moves = vec![YamlMove {
+            index: 0,
+            version: "1.4.0".to_string(),
+            endpoints: vec![replacement(
+                "GET",
+                "/v1/orders/{id}",
+                "POST",
+                "/v2/orders/lookup",
+            )],
+        }];
+        let moved = apply_yaml_moves(PINS, &moves).unwrap();
+        assert_eq!(
+            moved,
+            PINS.replace("version: \"1.0.0\"", "version: \"1.4.0\"")
+                .replace(
+                    "{ method: GET, path: \"/v1/orders/{id}\" }",
+                    "{ method: POST, path: \"/v2/orders/lookup\" }"
+                )
+        );
+        let block = vec![YamlMove {
+            index: 0,
+            version: "1.4.0".to_string(),
+            endpoints: vec![replacement("GET", "/v1/orders", "POST", "/v2/orders")],
+        }];
+        let moved = apply_yaml_moves(PINS, &block).unwrap();
+        assert!(
+            moved.contains("      - method: POST\n        path: /v2/orders\n"),
+            "{moved}"
+        );
+        let second = vec![YamlMove {
+            index: 1,
+            version: "2.1.0".to_string(),
+            endpoints: Vec::new(),
+        }];
+        assert!(
+            apply_yaml_moves(PINS, &second)
+                .unwrap()
+                .contains("    version: 2.1.0\n")
+        );
+    }
+
+    #[test]
+    fn yaml_moves_keep_crlf_and_refuse_what_the_file_lacks() {
+        let crlf = "requires:\r\n  - serviceName: a\r\n    version: 1.0.0\r\n";
+        let one = |index| {
+            vec![YamlMove {
+                index,
+                version: "1.1.0".to_string(),
+                endpoints: Vec::new(),
+            }]
+        };
+        assert_eq!(
+            apply_yaml_moves(crlf, &one(0)).unwrap(),
+            "requires:\r\n  - serviceName: a\r\n    version: 1.1.0\r\n"
+        );
+        assert!(apply_yaml_moves(crlf, &one(2)).is_err());
+        let missing = vec![YamlMove {
+            index: 0,
+            version: "1.1.0".to_string(),
+            endpoints: vec![replacement("GET", "/nope", "GET", "/new")],
+        }];
+        assert!(apply_yaml_moves(crlf, &missing).is_err());
+    }
+
+    #[test]
+    fn yaml_moves_pick_the_endpoint_by_method_and_path_and_skip_comments() {
+        let text = "requires:\n  - serviceName: a\n    # version: 0.0.1\n    version: 1.0.0\n    endpoints:\n      - method: GET\n        path: /orders\n      - method: POST\n        # path: /orders\n        path: /orders\n      - { method: GET, path: /x }\n      - { path: /x, method: PUT }\n";
+        let moves = vec![YamlMove {
+            index: 0,
+            version: "1.1.0".to_string(),
+            endpoints: vec![
+                replacement("POST", "/orders", "PUT", "/v2/orders"),
+                replacement("PUT", "/x", "PATCH", "/y"),
+            ],
+        }];
+        let moved = apply_yaml_moves(text, &moves).unwrap();
+        assert_eq!(
+            moved,
+            text.replace("    version: 1.0.0", "    version: 1.1.0")
+                .replace(
+                    "      - method: POST\n        # path: /orders\n        path: /orders\n",
+                    "      - method: PUT\n        # path: /orders\n        path: /v2/orders\n"
+                )
+                .replace("{ path: /x, method: PUT }", "{ path: /y, method: PATCH }")
+        );
+        let wrong = vec![YamlMove {
+            index: 0,
+            version: "1.1.0".to_string(),
+            endpoints: vec![replacement("DELETE", "/orders", "GET", "/z")],
+        }];
+        assert!(apply_yaml_moves(text, &wrong).is_err());
+    }
+
+    #[test]
+    fn yaml_moves_leave_lookalike_keys_and_refuse_files_without_the_require() {
+        let text = "requires:\n  - serviceName: a\n    myversion: 9\n    version 1\n    version:\n    version: 1.0.0\n    endpoints: [{ path: /x }, { method: GET, path: /y\nstrict: true\n";
+        let one = |endpoints: Vec<PlannedReplacement>| {
+            vec![YamlMove {
+                index: 0,
+                version: "1.1.0".to_string(),
+                endpoints,
+            }]
+        };
+        let moved = apply_yaml_moves(text, &one(Vec::new())).unwrap();
+        assert!(
+            moved.contains("    myversion: 9\n    version 1\n    version:\n    version: 1.1.0\n"),
+            "{moved}"
+        );
+        assert!(apply_yaml_moves(text, &one(vec![replacement("GET", "/x", "GET", "/z")])).is_err());
+        let moved =
+            apply_yaml_moves(text, &one(vec![replacement("GET", "/y", "POST", "/z")])).unwrap();
+        assert!(moved.contains("{ method: POST, path: /z\n"), "{moved}");
+        assert!(apply_yaml_moves("serviceName: a\n", &one(Vec::new())).is_err());
+        let block = "requires:\n  - serviceName: a\n    version: 1.0.0\n    endpoints:\n      - path: /x\n        # method: POST\n        method: GET\n";
+        let moved =
+            apply_yaml_moves(block, &one(vec![replacement("GET", "/x", "PUT", "/y")])).unwrap();
+        assert!(
+            moved.ends_with("      - path: /y\n        # method: POST\n        method: PUT\n"),
+            "{moved}"
+        );
+    }
+
+    #[test]
+    fn an_upgrade_proposal_reads_as_the_notice() {
+        let proposal = UpgradeProposal {
+            producer: "p".to_string(),
+            version: "1.0.0".to_string(),
+            upgrade: "1.1.0".to_string(),
+        };
+        assert!(
+            proposal
+                .to_string()
+                .starts_with("Sanshain: p 1.0.0 -> 1.1.0 breaks none")
+        );
+        assert_eq!(upgrade_plan_payload(&[]), json!({ "requires": [] }));
+    }
+
+    #[test]
+    fn yaml_moves_skip_pins_that_stay() {
+        let plan = vec![
+            PlannedUpgrade {
+                producername: "a".to_string(),
+                version: "1.0.0".to_string(),
+                found: true,
+                upgrade: None,
+                replaced: Vec::new(),
+            },
+            PlannedUpgrade {
+                producername: "b".to_string(),
+                version: "1.0.0".to_string(),
+                found: true,
+                upgrade: Some("1.2.0".to_string()),
+                replaced: Vec::new(),
+            },
+        ];
+        assert_eq!(
+            yaml_moves(&plan),
+            vec![YamlMove {
+                index: 1,
+                version: "1.2.0".to_string(),
+                endpoints: Vec::new()
+            }]
+        );
+    }
+
+    #[test]
+    fn catalog_payload_sends_trunk_for_trunk_and_the_tag_for_a_tag() {
+        let trunk = catalog_payload("kind: Component", &Stream::Trunk, true);
         assert_eq!(
             trunk,
             json!({ "catalog_info_yaml": "kind: Component", "trunk": true })
         );
-        let plain = catalog_payload("kind: Component", &Stream::None);
+        let plain = catalog_payload("kind: Component", &Stream::None, true);
         assert_eq!(plain, json!({ "catalog_info_yaml": "kind: Component" }));
-        let tagged = catalog_payload("kind: Component", &Stream::Tag("R".to_string()));
-        assert_eq!(tagged, json!({ "catalog_info_yaml": "kind: Component" }));
+        let tag = Stream::Tag("R".to_string());
+        let tagged = catalog_payload("kind: Component", &tag, true);
+        assert_eq!(
+            tagged,
+            json!({ "catalog_info_yaml": "kind: Component", "tag": "R" })
+        );
+        let refused = catalog_payload("kind: Component", &tag, false);
+        assert_eq!(refused, json!({ "catalog_info_yaml": "kind: Component" }));
+        assert!(tag_field_refused(
+            "unknown field `tag`, expected one of `catalog_info_yaml`, `trunk`"
+        ));
+        assert!(!tag_field_refused("unknown field `tags`"));
     }
 
     #[test]

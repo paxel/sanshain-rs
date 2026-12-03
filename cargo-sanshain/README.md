@@ -41,6 +41,7 @@ With `SANSHAIN_URL` and `SANSHAIN_TOKEN` in the environment:
 $ cargo sanshain provide          # snapshot (the default)
 $ cargo sanshain provide --ga     # immutable GA, from the release pipeline
 $ cargo sanshain require          # writes generated/user-service/user-service.yaml
+$ cargo sanshain upgrade          # moves the pins in sanshain.yaml; review the diff, commit it
 ```
 
 ## Licence

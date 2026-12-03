@@ -4,7 +4,7 @@
 
 use sanshain::{
     Annotation, AnnotationScope, ApiType, Client, Config, Endpoint, Error, GitBranches, Origin,
-    ProvideEntry, RequireEntry, RequireFormat, Stability, Stream, git_head,
+    ProvideEntry, RequireEntry, RequireFormat, Stability, Stream, UpgradeProposal, git_head,
 };
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -507,7 +507,7 @@ fn json_body(request: &str) -> serde_json::Value {
 }
 
 #[test]
-fn catalog_sends_trunk_only_on_a_trunk_build_and_never_a_tag() {
+fn catalog_sends_trunk_on_a_trunk_build_and_the_tag_on_a_tagged_one() {
     let file = catalog_file("catalog_streams");
     let cases = [
         (Stream::Trunk, true),
@@ -539,8 +539,34 @@ fn catalog_sends_trunk_only_on_a_trunk_build_and_never_a_tag() {
         if trunk {
             assert_eq!(payload["trunk"], true);
         }
-        assert!(payload.get("tag").is_none(), "{stream}: {payload}");
+        assert_eq!(
+            payload.get("tag").and_then(|t| t.as_str()),
+            stream.tag(),
+            "{stream}: {payload}"
+        );
     }
+}
+
+#[test]
+fn an_old_service_refusing_the_catalog_tag_gets_the_push_without_it() {
+    let file = catalog_file("catalog_tag_refused");
+    let refused = http_response(
+        "422 Unprocessable Entity",
+        "text/plain",
+        "Failed to deserialize the JSON body into the target type: unknown field `tag`, expected one of `catalog_info_yaml`, `trunk`, `annotations`",
+    );
+    let (url, handle) = mock_server(vec![refused, catalog_ok_response(false)]);
+    let client = Client::new(url.as_str(), None).with_stream(Stream::Tag("R".to_string()));
+    let recorded = match client.catalog("orders-service", &file) {
+        Ok(recorded) => recorded,
+        Err(err) => panic!("catalog failed: {err}"),
+    };
+    assert!(!recorded.trunk);
+    let requests = joined_requests(handle);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(json_body(&requests[0])["tag"], "R");
+    assert!(json_body(&requests[1]).get("tag").is_none());
+    assert!(client.take_warnings().is_empty(), "no strict failure");
 }
 
 #[test]
@@ -1753,4 +1779,91 @@ fn git_head_outside_a_repository_names_no_branch() {
     {
         assert_eq!(found, None);
     }
+}
+
+// --- upgrades (sanrs-1012) ---
+
+#[test]
+fn a_require_keeps_the_upgrade_proposal_and_no_warning() {
+    let response = "HTTP/1.1 200 OK\r\nContent-Type: application/yaml\r\nX-Sanshain-Upgrade: 1.5.0\r\nContent-Length: 15\r\nConnection: close\r\n\r\nopenapi: 3.0.3\n".to_string();
+    let (url, handle) = mock_server(vec![response]);
+    let client = Client::new(url.as_str(), None);
+    let entry = require_entry(
+        "require_upgrade",
+        vec![Endpoint {
+            method: "GET".to_string(),
+            path: "/users".to_string(),
+        }],
+    );
+    if let Err(err) = client.require("gateway-service", &entry) {
+        panic!("require failed: {err}");
+    }
+    joined_requests(handle);
+    let upgrades = client.take_upgrades();
+    assert_eq!(
+        upgrades,
+        vec![UpgradeProposal {
+            producer: "user-service".to_string(),
+            version: "1.2.0".to_string(),
+            upgrade: "1.5.0".to_string(),
+        }]
+    );
+    assert_eq!(
+        upgrades[0].to_string(),
+        "Sanshain: user-service 1.2.0 -> 1.5.0 breaks none of your endpoints. Run 'cargo sanshain upgrade' to move sanshain.yaml."
+    );
+    assert!(client.take_warnings().is_empty());
+    assert!(client.take_upgrades().is_empty(), "taken once");
+}
+
+#[test]
+fn the_upgrade_plan_sends_every_require_and_reads_the_moves() {
+    let plan = r#"{"plan":[{"producername":"user-service","api_type":"openapi","version":"1.2.0","found":true,"upgrade":"1.4.0","stability":"ga","replaced":[{"method":"GET","path":"/users","replaced_by":{"method":"GET","path":"/v2/users"}}],"deprecated":[]}]}"#;
+    let (url, handle) = mock_server(vec![http_response("200 OK", "application/json", plan)]);
+    let client = Client::new(url.as_str(), None);
+    let entry = require_entry(
+        "upgrade_plan",
+        vec![Endpoint {
+            method: "GET".to_string(),
+            path: "/users".to_string(),
+        }],
+    );
+    let planned = match client.upgrade_plan(&[entry]) {
+        Ok(Some(planned)) => planned,
+        other => panic!("expected a plan, got {other:?}"),
+    };
+    assert_eq!(planned[0].upgrade.as_deref(), Some("1.4.0"));
+    assert_eq!(planned[0].replaced[0].replaced_by.path, "/v2/users");
+    let requests = joined_requests(handle);
+    assert!(request_line(&requests[0]).starts_with("POST /upgrade-plan "));
+    assert_eq!(
+        json_body(&requests[0]),
+        serde_json::json!({"requires": [{"producername": "user-service", "api_type": "openapi",
+            "version": "1.2.0", "endpoints": [{"method": "GET", "path": "/users"}]}]})
+    );
+}
+
+#[test]
+fn an_older_service_has_no_upgrade_plan() {
+    let (url, handle) = mock_server(vec![http_response("404 Not Found", "text/plain", "")]);
+    let client = Client::new(url.as_str(), None);
+    match client.upgrade_plan(&[]) {
+        Ok(None) => {}
+        other => panic!("expected no plan, got {other:?}"),
+    }
+    joined_requests(handle);
+}
+
+#[test]
+fn a_failed_upgrade_plan_is_an_error() {
+    let (url, handle) = mock_server(vec![
+        http_response("500 Internal Server Error", "text/plain", "boom"),
+        version_response("2.20.0"),
+    ]);
+    let client = Client::new(url.as_str(), None);
+    match client.upgrade_plan(&[]) {
+        Err(err) => assert!(err.to_string().contains("500"), "{err}"),
+        Ok(plan) => panic!("expected an error, got {plan:?}"),
+    }
+    joined_requests(handle);
 }
