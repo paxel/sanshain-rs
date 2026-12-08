@@ -44,6 +44,9 @@ $ cargo sanshain require          # writes generated/user-service/user-service.y
 $ cargo sanshain upgrade          # moves the pins in sanshain.yaml; review the diff, commit it
 ```
 
+A `requires` entry's optional `outputFile` names the file it writes inside `outputDirectory`
+(`outputFile: users.yaml`); without it the file is `<serviceName>.yaml` (`.proto` for proto).
+
 ## Licence
 
 Apache-2.0. See [LICENSE](https://github.com/paxel/sanshain-rs/blob/summer/LICENSE).

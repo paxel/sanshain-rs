@@ -144,6 +144,7 @@ fn require_entry(name: &str, endpoints: Vec<Endpoint>) -> RequireEntry {
         output_directory: test_dir(name).join("out"),
         endpoints,
         format: None,
+        output_file: None,
     }
 }
 
@@ -475,6 +476,78 @@ fn relative_paths_resolve_against_the_config_directory() {
             .as_str()
             .is_some_and(|yaml| yaml.contains("title: Elsewhere"))
     );
+}
+
+// --- outputFile (sanrs-1013) ---
+
+#[test]
+fn output_file_names_the_file_of_a_single_require_and_of_a_bundle() {
+    for (name, endpoints) in [("output_file_single", 1), ("output_file_bundle", 2)] {
+        let (url, handle) = mock_server(vec![http_response(
+            "200 OK",
+            "application/yaml",
+            "openapi: 3.0.3\n",
+        )]);
+        let client = Client::new(url.as_str(), None);
+        let mut entry = require_entry(
+            name,
+            (0..endpoints)
+                .map(|i| Endpoint {
+                    method: "GET".to_string(),
+                    path: format!("/a{i}"),
+                })
+                .collect(),
+        );
+        entry.output_file = Some("users-api.yml".to_string());
+        let written = match client.require("gateway-service", &entry) {
+            Ok(written) => written,
+            Err(err) => panic!("{name}: require failed: {err}"),
+        };
+        assert_eq!(written, entry.output_directory.join("users-api.yml"));
+        assert!(written.exists(), "{name}: {}", written.display());
+        joined_requests(handle);
+    }
+}
+
+#[test]
+fn without_output_file_a_bundle_keeps_the_service_name() {
+    let (url, handle) = mock_server(vec![snippet()]);
+    let client = Client::new(url.as_str(), None);
+    let entry = bundle_require_entry("output_file_absent_bundle");
+    let written = match client.require("gateway-service", &entry) {
+        Ok(written) => written,
+        Err(err) => panic!("require failed: {err}"),
+    };
+    assert_eq!(written, entry.output_directory.join("user-service.yaml"));
+    joined_requests(handle);
+}
+
+/// A relative and an absolute `outputDirectory` naming the same folder meet
+/// only once resolved against the config's directory.
+#[test]
+fn two_entries_writing_the_same_resolved_file_are_refused() {
+    let dir = test_dir("output_file_collision");
+    let yaml = format!(
+        "serviceName: demo-service\nrequires:\n  - serviceName: user-service\n    version: 1.2.0\n    outputDirectory: out\n    outputFile: api.yaml\n    endpoints:\n      - method: GET\n        path: /x\n  - serviceName: order-service\n    version: 1.0.0\n    outputDirectory: {}\n    outputFile: api.yaml\n    endpoints:\n      - method: GET\n        path: /y\n",
+        dir.join("out").display()
+    );
+    let config_path = dir.join("sanshain.yaml");
+    if let Err(err) = std::fs::write(&config_path, yaml) {
+        panic!("failed to write config: {err}");
+    }
+    match Config::from_yaml_file(&config_path) {
+        Err(Error::Config(message)) => {
+            assert!(
+                message.starts_with("requires[1] (order-service): writes the same file "),
+                "{message}"
+            );
+            assert!(
+                message.contains("as requires[0] (user-service)"),
+                "{message}"
+            );
+        }
+        other => panic!("expected a configuration error, got {other:?}"),
+    }
 }
 
 // --- catalog ---

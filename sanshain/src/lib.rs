@@ -844,6 +844,25 @@ pub struct RequireEntry {
     /// type's own. Only [`RequireFormat::OpenApi`] for an AsyncAPI entry.
     #[serde(default)]
     pub format: Option<RequireFormat>,
+    /// `outputFile`: the name of the file the require writes inside
+    /// `outputDirectory`, used as written. Without it the file is
+    /// `<serviceName>.yaml` (`.proto` for proto).
+    #[serde(default)]
+    pub output_file: Option<String>,
+}
+
+impl RequireEntry {
+    /// The file a require of this entry writes.
+    fn output_path(&self) -> PathBuf {
+        match &self.output_file {
+            Some(name) => self.output_directory.join(name),
+            None => self.output_directory.join(format!(
+                "{}.{}",
+                self.service_name,
+                self.api_type.file_extension()
+            )),
+        }
+    }
 }
 
 /// A format a requires entry can ask the server to convert its snippet to.
@@ -992,6 +1011,7 @@ const KNOWN_REQUIRE_FIELDS: &[&str] = &[
     "outputDirectory",
     "endpoints",
     "format",
+    "outputFile",
 ];
 const KNOWN_ENDPOINT_FIELDS: &[&str] = &["method", "path"];
 const KNOWN_ANNOTATION_FIELDS: &[&str] = &["scope", "name", "value"];
@@ -1341,6 +1361,53 @@ fn check_format(context: &str, format: &Value, api_type: Option<&Value>) -> Resu
     Ok(())
 }
 
+/// `outputFile` is a plain file name inside `outputDirectory`: no directory,
+/// not `.` or `..`, not blank. `outputFile:` with no value counts as absent.
+fn check_output_file(context: &str, output_file: &Value) -> Result<()> {
+    let name = match output_file {
+        Value::Null => return Ok(()),
+        Value::String(name) => name.as_str(),
+        _ => {
+            return Err(Error::Config(format!(
+                "{context}: 'outputFile' must be a file name, as in outputFile: user-service.yaml"
+            )));
+        }
+    };
+    if name.trim().is_empty() {
+        return Err(Error::Config(format!(
+            "{context}: 'outputFile' is blank — name the file, as in outputFile: user-service.yaml, or leave the field out"
+        )));
+    }
+    if name.contains(['/', '\\']) || name == "." || name == ".." {
+        return Err(Error::Config(format!(
+            "{context}: outputFile '{name}' is not a plain file name — it names a file inside outputDirectory; a directory belongs in outputDirectory"
+        )));
+    }
+    Ok(())
+}
+
+/// Two entries writing the same file would overwrite each other: refused,
+/// naming both.
+fn check_output_files(requires: &[RequireEntry]) -> Result<()> {
+    for (i, entry) in requires.iter().enumerate() {
+        let path = entry.output_path();
+        if let Some((j, earlier)) = requires
+            .iter()
+            .enumerate()
+            .take(i)
+            .find(|(_, earlier)| earlier.output_path() == path)
+        {
+            return Err(Error::Config(format!(
+                "requires[{i}] ({}): writes the same file {} as requires[{j}] ({}) — give one of them its own 'outputFile' or 'outputDirectory'",
+                entry.service_name,
+                path.display(),
+                earlier.service_name
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The `annotations` list: every entry has the strings `scope` (`version` or
 /// `system`), `name` and `value`. A violation names its entry; the size limits
 /// are the service's to check. An extra key is an unknown field, not an error.
@@ -1428,10 +1495,14 @@ fn validate(value: &Value, unknown_fields: Vec<String>) -> Result<Config> {
             if let Some(format) = entry_obj.get("format") {
                 check_format(&context, format, entry_obj.get("apiType"))?;
             }
+            if let Some(output_file) = entry_obj.get("outputFile") {
+                check_output_file(&context, output_file)?;
+            }
         }
     }
 
     let raw: RawConfig = serde_json::from_value(value.clone()).map_err(invalid)?;
+    check_output_files(&raw.requires)?;
     let mut provides = Vec::new();
     if let Some(single) = raw.provide {
         provides.push(single);
@@ -1477,6 +1548,15 @@ impl Config {
         let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         if let (Ok(config), Some(dir)) = (&mut loaded.config, absolute.parent()) {
             config.resolve_paths_against(dir);
+        }
+        // Again on the resolved paths: `out` and an absolute path to the
+        // same folder only meet here.
+        let collision = match &loaded.config {
+            Ok(config) => check_output_files(&config.requires).err(),
+            Err(_) => None,
+        };
+        if let Some(err) = collision {
+            loaded.config = Err(err);
         }
         Ok(loaded)
     }
@@ -1535,8 +1615,8 @@ impl Config {
     /// `method` (upper case for OpenAPI, as written otherwise) and `path`,
     /// joined by a tab and ended by a newline. The lines are sorted by their
     /// UTF-8 bytes, a repeated line counts once, and the hash is the SHA-256 of
-    /// the lines, as 64 lower-case hex digits. `outputDirectory` and `format`
-    /// change files, not the set, and are left out. `None` without endpoints.
+    /// the lines, as 64 lower-case hex digits. `outputDirectory`, `outputFile`
+    /// and `format` change files, not the set, and are left out. `None` without endpoints.
     pub fn requires_hash(&self) -> Option<String> {
         // `String` orders by its UTF-8 bytes.
         let lines: std::collections::BTreeSet<String> = self
@@ -2481,6 +2561,7 @@ pub mod fuzzing {
             output_directory: PathBuf::from("generated"),
             endpoints: Vec::new(),
             format: None,
+            output_file: None,
         };
         let _ = annotations_field_refused(body);
         let _ = origin_field_refused(body);
@@ -2901,11 +2982,7 @@ impl Client {
                     )));
                 }
                 fs::create_dir_all(&entry.output_directory)?;
-                let out = entry.output_directory.join(format!(
-                    "{}.{}",
-                    entry.service_name,
-                    entry.api_type.file_extension()
-                ));
+                let out = entry.output_path();
                 fs::write(&out, body)?;
                 Ok(out)
             }
@@ -3070,6 +3147,7 @@ mod tests {
                 path: "/api/v1/users/{id}".to_string(),
             }],
             format: None,
+            output_file: None,
         }
     }
 
@@ -3797,6 +3875,160 @@ requires:
             }
             other => panic!("expected a configuration error, got {other:?}"),
         }
+    }
+
+    fn output_entry(name: &str, dir: &str, extra: &str) -> String {
+        format!(
+            "  - serviceName: {name}\n    version: 1.0.0\n    outputDirectory: {dir}\n{extra}    endpoints: [{{ method: GET, path: /a }}]\n"
+        )
+    }
+
+    fn output_config(requires: &str) -> Result<Config> {
+        Config::from_yaml_str(&format!("serviceName: s\nrequires:\n{requires}"))
+    }
+
+    #[test]
+    fn output_file_is_known_and_names_the_file() {
+        let loaded = Config::load_yaml_str(&format!(
+            "serviceName: s\nrequires:\n{}",
+            output_entry("users", "out", "    outputFile: users-api.yaml\n")
+        ));
+        let Ok(loaded) = loaded else {
+            panic!("the config should load");
+        };
+        assert!(
+            loaded.unknown_fields.is_empty(),
+            "no cat: {:?}",
+            loaded.unknown_fields
+        );
+        let Ok(config) = loaded.config else {
+            panic!("the config should validate");
+        };
+        assert_eq!(
+            config.requires[0].output_file.as_deref(),
+            Some("users-api.yaml")
+        );
+        assert_eq!(
+            config.requires[0].output_path(),
+            PathBuf::from("out/users-api.yaml")
+        );
+    }
+
+    #[test]
+    fn without_output_file_the_name_is_the_service_name() {
+        let Ok(config) = output_config(&output_entry("users", "out", "")) else {
+            panic!("the config should load");
+        };
+        assert_eq!(config.requires[0].output_file, None);
+        assert_eq!(
+            config.requires[0].output_path(),
+            PathBuf::from("out/users.yaml")
+        );
+        let mut proto = require_entry();
+        proto.api_type = ApiType::Proto;
+        assert_eq!(
+            proto.output_path(),
+            PathBuf::from("generated/user-service/user-service.proto")
+        );
+    }
+
+    #[test]
+    fn an_output_file_without_a_value_counts_as_absent() {
+        for extra in [
+            "    outputFile:\n",
+            "    outputFile: ~\n",
+            "    outputFile: null\n",
+        ] {
+            let Ok(config) = output_config(&output_entry("users", "out", extra)) else {
+                panic!("{extra}: the config should load");
+            };
+            assert_eq!(config.requires[0].output_file, None, "{extra}");
+            assert_eq!(
+                config.requires[0].output_path(),
+                PathBuf::from("out/users.yaml"),
+                "{extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_output_file_that_is_no_plain_file_name_is_refused() {
+        for (value, expected) in [
+            (
+                "sub/users.yaml",
+                "outputFile 'sub/users.yaml' is not a plain file name",
+            ),
+            (
+                "'sub\\users.yaml'",
+                "outputFile 'sub\\users.yaml' is not a plain file name",
+            ),
+            ("'.'", "outputFile '.' is not a plain file name"),
+            ("'..'", "outputFile '..' is not a plain file name"),
+            ("''", "'outputFile' is blank"),
+            ("'   '", "'outputFile' is blank"),
+            ("[a]", "'outputFile' must be a file name"),
+            ("42", "'outputFile' must be a file name"),
+            ("{ a: b }", "'outputFile' must be a file name"),
+        ] {
+            let extra = format!("    outputFile: {value}\n");
+            match output_config(&output_entry("users", "out", &extra)) {
+                Err(Error::Config(message)) => {
+                    assert!(
+                        message.starts_with(&format!("requires[0] (users): {expected}")),
+                        "{value}: {message}"
+                    );
+                }
+                other => panic!("{value}: expected a configuration error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn two_entries_writing_the_same_file_are_refused_naming_both() {
+        for (first, second) in [
+            (
+                output_entry("users", "out", "    outputFile: api.yaml\n"),
+                output_entry("orders", "out/", "    outputFile: api.yaml\n"),
+            ),
+            (
+                output_entry("users", "out", ""),
+                output_entry("orders", "out", "    outputFile: users.yaml\n"),
+            ),
+            (
+                output_entry("users", "out", ""),
+                output_entry("users", "out", ""),
+            ),
+        ] {
+            match output_config(&format!("{first}{second}")) {
+                Err(Error::Config(message)) => {
+                    assert!(message.starts_with("requires[1] ("), "{message}");
+                    assert!(message.contains("as requires[0] (users)"), "{message}");
+                    assert!(message.contains("'outputFile'"), "{message}");
+                }
+                other => panic!("expected a configuration error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_same_file_name_in_other_folders_or_other_names_load() {
+        let requires = format!(
+            "{}{}{}",
+            output_entry("users", "out", "    outputFile: api.yaml\n"),
+            output_entry("orders", "elsewhere", "    outputFile: api.yaml\n"),
+            output_entry("billing", "out", ""),
+        );
+        assert!(output_config(&requires).is_ok());
+    }
+
+    #[test]
+    fn output_file_leaves_the_requires_hash_alone() {
+        let plain = output_config(&output_entry("users", "out", "")).ok();
+        let named = output_config(&output_entry("users", "out", "    outputFile: api.yaml\n")).ok();
+        assert_eq!(
+            plain.and_then(|c| c.requires_hash()),
+            named.and_then(|c| c.requires_hash())
+        );
     }
 
     #[test]
