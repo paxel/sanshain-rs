@@ -1362,10 +1362,10 @@ fn check_format(context: &str, format: &Value, api_type: Option<&Value>) -> Resu
 }
 
 /// `outputFile` is a plain file name inside `outputDirectory`: no directory,
-/// not `.` or `..`, not blank.
+/// not `.` or `..`, not blank. `outputFile:` with no value counts as absent.
 fn check_output_file(context: &str, output_file: &Value) -> Result<()> {
     let name = match output_file {
-        Value::Null => "",
+        Value::Null => return Ok(()),
         Value::String(name) => name.as_str(),
         _ => {
             return Err(Error::Config(format!(
@@ -3933,6 +3933,25 @@ requires:
     }
 
     #[test]
+    fn an_output_file_without_a_value_counts_as_absent() {
+        for extra in [
+            "    outputFile:\n",
+            "    outputFile: ~\n",
+            "    outputFile: null\n",
+        ] {
+            let Ok(config) = output_config(&output_entry("users", "out", extra)) else {
+                panic!("{extra}: the config should load");
+            };
+            assert_eq!(config.requires[0].output_file, None, "{extra}");
+            assert_eq!(
+                config.requires[0].output_path(),
+                PathBuf::from("out/users.yaml"),
+                "{extra}"
+            );
+        }
+    }
+
+    #[test]
     fn an_output_file_that_is_no_plain_file_name_is_refused() {
         for (value, expected) in [
             (
@@ -3947,14 +3966,11 @@ requires:
             ("'..'", "outputFile '..' is not a plain file name"),
             ("''", "'outputFile' is blank"),
             ("'   '", "'outputFile' is blank"),
-            ("", "'outputFile' is blank"),
             ("[a]", "'outputFile' must be a file name"),
+            ("42", "'outputFile' must be a file name"),
+            ("{ a: b }", "'outputFile' must be a file name"),
         ] {
-            let extra = if value.is_empty() {
-                "    outputFile:\n".to_string()
-            } else {
-                format!("    outputFile: {value}\n")
-            };
+            let extra = format!("    outputFile: {value}\n");
             match output_config(&output_entry("users", "out", &extra)) {
                 Err(Error::Config(message)) => {
                     assert!(
