@@ -1940,3 +1940,197 @@ fn a_failed_upgrade_plan_is_an_error() {
     }
     joined_requests(handle);
 }
+
+// --- compatibility report (sanrs-1014) ---
+
+const REFUSED_REPORT: &str = r#"{"producername":"demo-service","api_type":"openapi","version":"1.4.0","stability":"snapshot","accepted":false,"rule":"breaking_without_major","message":"breaking","proposed_version":"2.0.0","baseline":{"version":"1.3.0","stability":"ga"},"impact":"major","explanation":"1 change breaks Consumers of GA 1.3.0.","breaks":[{"kind":"path_removed","location":"/orders","message":"Path '/orders' was removed","operation":{"method":"GET","path":"/orders"}}],"proposals":[{"method":"GET","path":"/orders","new_path":"/v2/orders","text":"Keep GET /orders and add GET /v2/orders.","yaml":"paths:\n  /orders: {}\n"}]}"#;
+
+fn refused_by(rule: &str) -> String {
+    http_response(
+        "409 Conflict",
+        "application/json",
+        &format!(
+            r#"{{"error":"version 1.4.0 is breaking","proposed_version":"2.0.0","rule":"{rule}"}}"#
+        ),
+    )
+}
+
+#[test]
+fn the_compatibility_report_sends_the_document_and_reads_every_field() {
+    let (url, handle) = mock_server(vec![http_response(
+        "200 OK",
+        "application/json",
+        REFUSED_REPORT,
+    )]);
+    let client = Client::new(url.as_str(), Some("token".to_string()));
+    let entry = spec_entry("report_fields", ApiType::OpenApi);
+    let report = match client.compatibility_report("demo-service", &entry, Stability::Ga) {
+        Ok(Some(report)) => report,
+        other => panic!("expected a report, got {other:?}"),
+    };
+    assert!(!report.accepted);
+    assert_eq!(report.rule.as_deref(), Some("breaking_without_major"));
+    assert_eq!(report.proposed_version.as_deref(), Some("2.0.0"));
+    assert_eq!(report.impact.as_deref(), Some("major"));
+    assert_eq!(
+        report.baseline.as_ref().map(|b| b.version.as_str()),
+        Some("1.3.0")
+    );
+    assert_eq!(
+        report.breaks[0].operation.as_ref().map(|o| o.path.as_str()),
+        Some("/orders")
+    );
+    assert_eq!(report.proposals[0].new_path.as_deref(), Some("/v2/orders"));
+    assert_eq!(
+        report.to_string(),
+        "1 change breaks Consumers of GA 1.3.0.\npath_removed /orders: Path '/orders' was removed\nKeep GET /orders and add GET /v2/orders.\npaths:\n  /orders: {}"
+    );
+    let requests = joined_requests(handle);
+    assert!(request_line(&requests[0]).starts_with("POST /compatibility-report "));
+    assert!(requests[0].contains("Bearer token"));
+    assert_eq!(
+        json_body(&requests[0]),
+        serde_json::json!({"producername": "demo-service", "api_type": "openapi",
+            "content": "openapi: 3.0.3\ninfo:\n  title: Demo\n  version: 1.4.0\npaths: {}\n",
+            "stability": "ga"})
+    );
+}
+
+#[test]
+fn a_report_without_a_baseline_is_its_explanation() {
+    let body = r#"{"producername":"p","api_type":"asyncapi","version":"1.0.0","stability":"snapshot","accepted":true,"baseline":null,"explanation":"No GA to compare with.","breaks":[]}"#;
+    let (url, handle) = mock_server(vec![http_response("200 OK", "application/json", body)]);
+    let client = Client::new(url.as_str(), None);
+    let entry = spec_entry("report_no_baseline", ApiType::AsyncApi);
+    let report = match client.compatibility_report("p", &entry, Stability::Snapshot) {
+        Ok(Some(report)) => report,
+        other => panic!("expected a report, got {other:?}"),
+    };
+    assert!(report.accepted);
+    assert_eq!(report.baseline, None);
+    assert_eq!(report.to_string(), "No GA to compare with.");
+    assert_eq!(
+        json_body(&joined_requests(handle)[0])["api_type"],
+        "asyncapi"
+    );
+}
+
+#[test]
+fn an_older_service_has_no_compatibility_report() {
+    let (url, handle) = mock_server(vec![http_response("404 Not Found", "text/plain", "")]);
+    let client = Client::new(url.as_str(), None);
+    let entry = spec_entry("report_old", ApiType::OpenApi);
+    match client.compatibility_report("demo-service", &entry, Stability::Snapshot) {
+        Ok(None) => {}
+        other => panic!("expected no report, got {other:?}"),
+    }
+    joined_requests(handle);
+}
+
+#[test]
+fn a_failed_compatibility_report_is_an_error() {
+    let (url, handle) = mock_server(vec![
+        http_response(
+            "400 Bad Request",
+            "application/json",
+            r#"{"error":"document has no version"}"#,
+        ),
+        version_response("2.22.0"),
+    ]);
+    let client = Client::new(url.as_str(), None);
+    let entry = spec_entry("report_failed", ApiType::OpenApi);
+    match client.compatibility_report("demo-service", &entry, Stability::Snapshot) {
+        Err(err) => assert_eq!(
+            err.to_string(),
+            "compatibility report failed (400): document has no version"
+        ),
+        Ok(report) => panic!("expected an error, got {report:?}"),
+    }
+    joined_requests(handle);
+}
+
+#[test]
+fn a_provide_refused_by_a_reported_rule_carries_the_report() {
+    for rule in ["breaking_without_major", "immutable_ga"] {
+        let (url, handle) = mock_server(vec![
+            refused_by(rule),
+            version_response("2.22.0"),
+            http_response("200 OK", "application/json", REFUSED_REPORT),
+        ]);
+        let client = Client::new(url.as_str(), None);
+        let entry = spec_entry("provide_reported", ApiType::OpenApi);
+        let message = match client.provide("demo-service", &entry, Stability::Ga) {
+            Err(err) => err.to_string(),
+            Ok(_) => panic!("expected the provide to be rejected"),
+        };
+        assert!(
+            message
+                .starts_with("provide rejected (409): version 1.4.0 is breaking\nPublish as 2.0.0"),
+            "{message}"
+        );
+        assert!(
+            message.ends_with("\n1 change breaks Consumers of GA 1.3.0.\npath_removed /orders: Path '/orders' was removed\nKeep GET /orders and add GET /v2/orders.\npaths:\n  /orders: {}"),
+            "{message}"
+        );
+        let requests = joined_requests(handle);
+        assert!(request_line(&requests[2]).starts_with("POST /compatibility-report "));
+        assert_eq!(json_body(&requests[2])["stability"], "ga");
+        assert_eq!(
+            json_body(&requests[2])["content"],
+            json_body(&requests[0])["openapi_yaml"]
+        );
+    }
+}
+
+#[test]
+fn a_provide_refused_by_another_rule_asks_for_no_report() {
+    let (url, handle) = mock_server(vec![
+        refused_by("snapshot_owned"),
+        version_response("2.22.0"),
+    ]);
+    let client = Client::new(url.as_str(), None);
+    let entry = spec_entry("provide_unreported", ApiType::OpenApi);
+    let message = match client.provide("demo-service", &entry, Stability::Snapshot) {
+        Err(err) => err.to_string(),
+        Ok(_) => panic!("expected the provide to be rejected"),
+    };
+    assert!(!message.contains("Consumers"), "{message}");
+    assert_eq!(joined_requests(handle).len(), 2);
+}
+
+#[test]
+fn a_refused_provide_whose_report_fails_keeps_its_own_error() {
+    let (url, handle) = mock_server(vec![
+        refused_by("breaking_without_major"),
+        version_response("2.22.0"),
+        http_response("500 Internal Server Error", "text/plain", "boom"),
+        version_response("2.22.0"),
+    ]);
+    let client = Client::new(url.as_str(), None);
+    let entry = spec_entry("provide_report_failed", ApiType::OpenApi);
+    let message = match client.provide("demo-service", &entry, Stability::Snapshot) {
+        Err(err) => err.to_string(),
+        Ok(_) => panic!("expected the provide to be rejected"),
+    };
+    assert!(message.starts_with("provide rejected (409)"), "{message}");
+    assert!(!message.contains("boom"), "{message}");
+    assert_eq!(joined_requests(handle).len(), 4);
+}
+
+#[test]
+fn a_refused_provide_on_a_service_without_the_report_keeps_its_own_error() {
+    let (url, handle) = mock_server(vec![
+        refused_by("immutable_ga"),
+        version_response("2.21.0"),
+        http_response("404 Not Found", "text/plain", ""),
+    ]);
+    let client = Client::new(url.as_str(), None);
+    let entry = spec_entry("provide_report_missing", ApiType::OpenApi);
+    let message = match client.provide("demo-service", &entry, Stability::Ga) {
+        Err(err) => err.to_string(),
+        Ok(_) => panic!("expected the provide to be rejected"),
+    };
+    assert!(message.starts_with("provide rejected (409)"), "{message}");
+    assert!(!message.contains("Consumers"), "{message}");
+    assert_eq!(joined_requests(handle).len(), 3);
+}
