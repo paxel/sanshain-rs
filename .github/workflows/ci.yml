@@ -25,12 +25,12 @@ jobs:
   # Known vulnerabilities and licences of every dependency: osv-scanner decided by gates'
   # osv_gate.py. What is accepted stands in osv-scanner.toml.
   vulns:
-    uses: paxel/gates/.github/workflows/vulns.yml@5933c5f4ec6466db19d5531f8fc34b34dbab698e # v1.6.1
+    uses: paxel/gates/.github/workflows/vulns.yml@a013f8be12f5a9be272ab306b5643f3fb2d7604f # v1.6.2
 
   # On the Rust release rust-toolchain.toml pins. Linux only: the release ships source, as
   # crates, and no binary for any system.
   rust:
-    uses: paxel/gates/.github/workflows/rust.yml@5933c5f4ec6466db19d5531f8fc34b34dbab698e # v1.6.1
+    uses: paxel/gates/.github/workflows/rust.yml@a013f8be12f5a9be272ab306b5643f3fb2d7604f # v1.6.2
 
   # The README promises this floor, so it is built and tested, not just declared.
   # Keep in sync with `rust-version` in the workspace Cargo.toml.
@@ -49,6 +49,6 @@ jobs:
 
   sonar:
     needs: rust
-    uses: paxel/gates/.github/workflows/sonar.yml@5933c5f4ec6466db19d5531f8fc34b34dbab698e # v1.6.1
+    uses: paxel/gates/.github/workflows/sonar.yml@a013f8be12f5a9be272ab306b5643f3fb2d7604f # v1.6.2
     secrets:
       sonar-token: ${{ secrets.SQ_TOKEN }}
