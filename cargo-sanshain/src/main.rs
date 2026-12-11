@@ -67,6 +67,17 @@ enum Commands {
     /// named replacement; edits the file, never commits (needs Sanshain
     /// Service 2.20.0 or later)
     Upgrade,
+    /// Print what would break in each configured spec without providing it;
+    /// fails when a provide would be refused (needs Sanshain Service 2.22.0
+    /// or later)
+    Compatibility {
+        /// Ask as for an immutable GA (same switch as SANSHAIN_GA=true; beats
+        /// SANSHAIN_GA and autoGa)
+        #[arg(long)]
+        ga: bool,
+        #[command(flatten)]
+        stream: StreamArgs,
+    },
 }
 
 /// The values of the `{{NAME}}` placeholders in the annotations of
@@ -282,7 +293,65 @@ fn main() -> anyhow::Result<()> {
         Commands::Require { stream, sets } => require(&config, &mode, &stream, &sets),
         Commands::Catalog { stream, sets } => catalog(&config, &mode, &stream, &sets),
         Commands::Upgrade => upgrade(&config, &mode),
+        Commands::Compatibility { ga, stream } => compatibility(&config, &mode, ga, &stream),
     }
+}
+
+/// Prints the compatibility report of every provided spec to stdout. A spec
+/// whose provide would be refused fails the command, which best effort softens.
+fn compatibility(
+    config: &Config,
+    mode: &Mode,
+    ga: bool,
+    stream: &StreamArgs,
+) -> anyhow::Result<()> {
+    let Some(service_name) = config.service_name.as_deref() else {
+        return skip(mode, "serviceName", "compatibility");
+    };
+    if config.provides.is_empty() {
+        return skip(mode, "provide/provides entries", "compatibility");
+    }
+    soften(mode, report_all(config, service_name, mode, ga, stream))
+}
+
+fn report_all(
+    config: &Config,
+    service_name: &str,
+    mode: &Mode,
+    ga: bool,
+    stream: &StreamArgs,
+) -> anyhow::Result<()> {
+    let (_, declared) = stream.resolve_declared(mode)?;
+    let stability = Stability::resolve(ga.then_some(true), config.auto_ga, declared);
+    let client = client(config, mode)?;
+    let mut refused = Vec::new();
+    for entry in config.provides.iter().filter(|entry| !entry.retired) {
+        if !entry.file.exists() {
+            let message = format!("Spec file not found: {}", entry.file.display());
+            if !mode.best_effort {
+                bail!(message);
+            }
+            eprintln!("{message}");
+            continue;
+        }
+        let report = client.compatibility_report(service_name, entry, stability);
+        // An older service has no report for any entry: one warning is enough.
+        let Some(report) = checked(mode, &client.take_warnings(), report)? else {
+            return Ok(());
+        };
+        println!("{}", report.header(&entry.file));
+        println!("{report}");
+        if !report.accepted {
+            refused.push(entry.file.display().to_string());
+        }
+    }
+    if !refused.is_empty() {
+        bail!(
+            "compatibility: the provide would be refused for {}",
+            refused.join(", ")
+        );
+    }
+    Ok(())
 }
 
 /// A missing or broken sanshain.yaml, as a failure strict mode demands when

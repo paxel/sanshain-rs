@@ -5,16 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 
-## [4.3.0]
+## [4.4.0]
 
 ### Added
-- A `requires` entry's `outputFile` names the file the require writes inside `outputDirectory` instead of `<serviceName>.yaml` ([sanrs-1013](https://github.com/paxel/sanshain-rs/issues/27)).
+- A provide that Sanshain Service 2.22.0 refuses as `breaking_without_major` or `immutable_ga` prints the service's compatibility report after the error: every change that breaks, and for OpenAPI how to keep the old endpoint; the provide still fails ([sanrs-1014](https://github.com/paxel/sanshain-rs/issues/29)).
+- `cargo sanshain compatibility` prints the compatibility report of every provided spec without providing it, and fails when a provide would be refused; an older service gets one warning. The library offers `Client::compatibility_report` ([sanrs-1014](https://github.com/paxel/sanshain-rs/issues/29)).
 
-### Changed
-- Two `requires` entries that write the same file are refused when `sanshain.yaml` is read, naming both; before, the later one overwrote the earlier ([sanrs-1013](https://github.com/paxel/sanshain-rs/issues/27)).
-
-### Security
-- Updated `serde_json` to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659).
+### Internal
+- Rust 1.100.0 → 1.100.1.
+- Workflow actions: paxel/gates v1.4.1 → v1.6.2; tests and scans run on pull requests, a release can be tagged on a green pull request ([sanrs-1015](https://github.com/paxel/sanshain-rs/issues/30)).
 
 ---
 

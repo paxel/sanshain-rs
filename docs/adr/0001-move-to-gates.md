@@ -19,7 +19,7 @@ had a choice.
 
 **The oldest supported Rust.** The crates promise Rust 1.89 in `rust-version`, and a
 published library keeps such a promise only when it is tested. The shared Rust gate runs on
-the release `rust-toolchain.toml` pins, 1.100.0. So CI keeps a job of the repository's own
+the release `rust-toolchain.toml` pins, 1.100.1. So CI keeps a job of the repository's own
 that runs the tests on 1.89, naming the toolchain, because the pin file would otherwise
 choose there too.
 

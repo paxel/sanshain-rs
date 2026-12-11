@@ -3,6 +3,17 @@
 This file contains historical changelog entries for sanshain-rs.
 For recent changes, see [CHANGELOG.md](CHANGELOG.md).
 
+## [4.3.0] - 2026-12-08
+
+### Added
+- A `requires` entry's `outputFile` names the file the require writes inside `outputDirectory` instead of `<serviceName>.yaml` ([sanrs-1013](https://github.com/paxel/sanshain-rs/issues/27)).
+
+### Changed
+- Two `requires` entries that write the same file are refused when `sanshain.yaml` is read, naming both; before, the later one overwrote the earlier ([sanrs-1013](https://github.com/paxel/sanshain-rs/issues/27)).
+
+### Security
+- Updated `serde_json` to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659).
+
 ## [4.2.0] - 2026-12-03
 
 ### Added

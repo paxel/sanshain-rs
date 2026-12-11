@@ -1803,3 +1803,160 @@ fn upgrade_says_when_nothing_moves_and_an_older_service_leaves_the_file() {
     assert_success(&output);
     assert!(stdout(&output).contains("has no requires to move"));
 }
+
+// --- compatibility report (sanrs-1014) ---
+
+fn report_response(accepted: bool) -> String {
+    http_response(
+        "200 OK",
+        &format!(
+            r#"{{"producername":"demo-service","api_type":"openapi","version":"1.4.0","stability":"ga","accepted":{accepted},"baseline":{{"version":"1.3.0","stability":"ga"}},"explanation":"Compared with GA 1.3.0.","breaks":[{{"kind":"path_removed","location":"/orders","message":"Path '/orders' was removed"}}],"proposals":[{{"method":"GET","path":"/orders","text":"Keep GET /orders.","yaml":"paths:\n  /orders: {{}}\n"}}]}}"#
+        ),
+    )
+}
+
+fn compatibility_project(name: &str, url: &str, extra: &str) -> PathBuf {
+    let dir = project(name);
+    write(
+        &dir.join("sanshain.yaml"),
+        &format!(
+            "serviceName: demo-service\nsanshainUrl: {url}\n{extra}provides:\n  - file: specs/openapi.yaml\n"
+        ),
+    );
+    write_spec(&dir);
+    dir
+}
+
+#[test]
+fn compatibility_prints_the_report_and_passes_when_the_provide_would_be_accepted() {
+    let (url, handle) = mock_server(vec![report_response(true)]);
+    let dir = compatibility_project("compat_accepted", &url, "autoGa: true\n");
+    let output = run(&dir, &["compatibility", "--trunk"], &[]);
+    assert_success(&output);
+    let out = stdout(&output);
+    assert!(
+        out.contains("Compatibility of demo-service 1.4.0 (openapi, ga) from ")
+            && out.contains("specs/openapi.yaml: accepted\nCompared with 1.3.0 (ga)\nCompared with GA 1.3.0.\npath_removed /orders: Path '/orders' was removed\nKeep GET /orders.\npaths:\n  /orders: {}\n"),
+        "{out}"
+    );
+    let requests = joined_requests(handle);
+    assert!(requests[0].starts_with("POST /compatibility-report "));
+    assert!(
+        requests[0].contains(r#""stability":"ga""#),
+        "{}",
+        requests[0]
+    );
+}
+
+#[test]
+fn compatibility_fails_when_the_provide_would_be_refused_unless_best_effort() {
+    let (url, handle) = mock_server(vec![report_response(false), report_response(false)]);
+    let dir = compatibility_project("compat_refused", &url, "");
+    let output = run(&dir, &["compatibility"], &[]);
+    assert_failure(&output);
+    assert!(
+        stdout(&output).contains("specs/openapi.yaml: refused\nCompared with 1.3.0 (ga)\n"),
+        "{}",
+        stdout(&output)
+    );
+    assert!(
+        stderr(&output).contains("compatibility: the provide would be refused for "),
+        "{}",
+        stderr(&output)
+    );
+    let output = run(&dir, &["compatibility", "--best-effort"], &[]);
+    assert_success(&output);
+    assert!(stderr(&output).contains("Continuing (best effort)"));
+    drop(joined_requests(handle));
+}
+
+#[test]
+fn compatibility_warns_once_and_passes_on_a_service_without_the_report() {
+    let (url, handle) = mock_server(vec![http_response("404 Not Found", "")]);
+    let dir = project("compat_old");
+    write(
+        &dir.join("sanshain.yaml"),
+        &format!(
+            "serviceName: demo-service\nsanshainUrl: {url}\nprovides:\n  - file: specs/openapi.yaml\n  - file: specs/openapi.yaml\n    apiType: asyncapi\n"
+        ),
+    );
+    write_spec(&dir);
+    let output = run(&dir, &["compatibility", "--ga"], &[]);
+    assert_success(&output);
+    assert_eq!(
+        stderr(&output),
+        format!("warning: Sanshain {url} has no compatibility report (needs 2.22.0)\n")
+    );
+    assert_eq!(joined_requests(handle).len(), 1);
+}
+
+#[test]
+fn compatibility_without_provides_skips() {
+    let dir = project("compat_empty");
+    write(
+        &dir.join("sanshain.yaml"),
+        "serviceName: demo-service\nsanshainUrl: http://127.0.0.1:9\n",
+    );
+    let output = run(&dir, &["compatibility"], &[]);
+    assert_success(&output);
+    assert!(
+        stderr(&output)
+            .contains("No provide/provides entries in sanshain.yaml - skipping compatibility."),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn a_refused_provide_prints_the_report_on_stderr() {
+    let (url, handle) = mock_server(vec![
+        http_response(
+            "409 Conflict",
+            r#"{"error":"version 1.4.0 is breaking","proposed_version":"2.0.0","rule":"breaking_without_major"}"#,
+        ),
+        version_response("2.22.0"),
+        report_response(false),
+    ]);
+    let dir = compatibility_project("compat_provide", &url, "");
+    let output = run(&dir, &["provide"], &[]);
+    assert_failure(&output);
+    let err = stderr(&output);
+    assert!(
+        err.contains("provide rejected (409): version 1.4.0 is breaking"),
+        "{err}"
+    );
+    assert!(
+        err.contains("path_removed /orders: Path '/orders' was removed"),
+        "{err}"
+    );
+    assert!(
+        !stdout(&output).contains("path_removed"),
+        "{}",
+        stdout(&output)
+    );
+    drop(joined_requests(handle));
+}
+
+#[test]
+fn a_refused_provide_whose_report_fails_warns_before_its_error() {
+    let (url, handle) = mock_server(vec![
+        http_response(
+            "409 Conflict",
+            r#"{"error":"version 1.4.0 is breaking","proposed_version":"2.0.0","rule":"immutable_ga"}"#,
+        ),
+        version_response("2.22.0"),
+        http_response("500 Internal Server Error", r#"{"error":"boom"}"#),
+        version_response("2.22.0"),
+    ]);
+    let dir = compatibility_project("compat_provide_failed", &url, "");
+    let output = run(&dir, &["provide"], &[]);
+    assert_failure(&output);
+    let err = stderr(&output);
+    let warning = err.find("warning: No compatibility report: 500: boom\n");
+    let error = err.find("provide rejected (409): version 1.4.0 is breaking");
+    assert!(
+        matches!((warning, error), (Some(w), Some(e)) if w < e),
+        "{err}"
+    );
+    drop(joined_requests(handle));
+}

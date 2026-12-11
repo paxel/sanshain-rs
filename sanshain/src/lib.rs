@@ -1675,11 +1675,167 @@ pub fn resolve_url(config_url: Option<&str>, env_url: Option<&str>) -> Result<St
 }
 
 /// The error body every failure response carries; `proposed_version` appears
-/// only on a 409 refusing a provide by the version rules.
+/// only on a 409 refusing a provide by the version rules, and beside it, since
+/// Sanshain Service 2.22.0, the `rule` that refused it.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ErrorBody {
     pub error: String,
     pub proposed_version: Option<String>,
+    #[serde(default)]
+    pub rule: Option<String>,
+}
+
+/// The 409 rules after which a provide asks for the compatibility report.
+const REPORTED_RULES: [&str; 2] = ["breaking_without_major", "immutable_ga"];
+
+/// The GA a compatibility report compares the document with.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ReportBaseline {
+    pub version: String,
+    pub stability: String,
+}
+
+/// The OpenAPI operation a break is in.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct BreakOperation {
+    pub method: String,
+    pub path: String,
+}
+
+/// One change that breaks a Consumer of the baseline.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct CompatibilityBreak {
+    pub kind: String,
+    pub location: String,
+    pub message: String,
+    #[serde(default)]
+    pub operation: Option<BreakOperation>,
+    #[serde(default)]
+    pub component: Option<String>,
+}
+
+/// For OpenAPI: how to keep one broken operation and put the change on a new
+/// endpoint version. `yaml` is what to copy into the document.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct CompatibilityProposal {
+    pub method: String,
+    pub path: String,
+    #[serde(default)]
+    pub new_path: Option<String>,
+    pub text: String,
+    pub yaml: String,
+}
+
+/// Sanshain Service 2.22.0's compatibility report on a document: the
+/// provide's version rules as a dry run, and every change that breaks a
+/// Consumer of the GA it is compared with. Its [`Display`](std::fmt::Display)
+/// is the explanation, then each break as `<kind> <location>: <message>`,
+/// then each proposal's text and YAML as the service sent them.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct CompatibilityReport {
+    pub producername: String,
+    pub api_type: String,
+    pub version: String,
+    pub stability: String,
+    /// Whether the provide would be accepted.
+    pub accepted: bool,
+    #[serde(default)]
+    pub rule: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub proposed_version: Option<String>,
+    /// `None` when the line has no GA to compare with.
+    #[serde(default)]
+    pub baseline: Option<ReportBaseline>,
+    #[serde(default)]
+    pub impact: Option<String>,
+    pub explanation: String,
+    #[serde(default)]
+    pub breaks: Vec<CompatibilityBreak>,
+    #[serde(default)]
+    pub proposals: Vec<CompatibilityProposal>,
+}
+
+impl CompatibilityReport {
+    /// The lines that start a printed report: what was checked and whether
+    /// its provide would be accepted, then the GA it was compared with, when
+    /// there is one.
+    pub fn header(&self, file: &Path) -> String {
+        let verdict = match (self.accepted, &self.rule) {
+            (true, _) => "accepted".to_string(),
+            (false, Some(rule)) => format!("refused ({rule})"),
+            (false, None) => "refused".to_string(),
+        };
+        let mut header = format!(
+            "Compatibility of {} {} ({}, {}) from {}: {verdict}",
+            self.producername,
+            self.version,
+            self.api_type,
+            self.stability,
+            file.display()
+        );
+        if let Some(baseline) = &self.baseline {
+            header.push_str(&format!(
+                "\nCompared with {} ({})",
+                baseline.version, baseline.stability
+            ));
+            if let Some(impact) = &self.impact {
+                header.push_str(&format!(", impact {impact}"));
+            }
+        }
+        header
+    }
+}
+
+impl std::fmt::Display for CompatibilityReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.explanation)?;
+        for broken in &self.breaks {
+            write!(
+                f,
+                "\n{} {}: {}",
+                broken.kind, broken.location, broken.message
+            )?;
+        }
+        for proposal in &self.proposals {
+            write!(
+                f,
+                "\n{}\n{}",
+                proposal.text,
+                proposal.yaml.trim_end_matches('\n')
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// What an older service without the report (before 2.22.0) is warned with.
+pub(crate) fn no_report_warning(base_url: &str) -> String {
+    format!("Sanshain {base_url} has no compatibility report (needs 2.22.0)")
+}
+
+/// The request body of `POST /compatibility-report`.
+pub(crate) fn compatibility_report_payload(
+    producername: &str,
+    api_type: ApiType,
+    content: &str,
+    stability: Stability,
+) -> Value {
+    json!({
+        "producername": producername,
+        "api_type": api_type.as_str(),
+        "content": normalize_line_endings(content),
+        "stability": stability.as_str(),
+    })
+}
+
+/// Whether a refused provide's body names a rule the report explains.
+fn reported_rule(body: &str) -> bool {
+    serde_json::from_str::<ErrorBody>(body)
+        .ok()
+        .and_then(|b| b.rule)
+        .is_some_and(|rule| REPORTED_RULES.contains(&rule.as_str()))
 }
 
 /// What the server stored for a successful provide.
@@ -2812,6 +2968,79 @@ impl Client {
         }
     }
 
+    /// Asks Sanshain Service 2.22.0's compatibility report on one spec file
+    /// under the given stability: the provide's version rules as a dry run and
+    /// every change that breaks a Consumer. Records nothing, so any token may
+    /// ask. `None` when the service has no report (before 2.22.0), after a
+    /// warning on stderr.
+    pub fn compatibility_report(
+        &self,
+        producername: &str,
+        entry: &ProvideEntry,
+        stability: Stability,
+    ) -> Result<Option<CompatibilityReport>> {
+        let content = fs::read_to_string(&entry.file)?;
+        self.report_on(producername, entry.api_type, &content, stability)
+    }
+
+    fn report_on(
+        &self,
+        producername: &str,
+        api_type: ApiType,
+        content: &str,
+        stability: Stability,
+    ) -> Result<Option<CompatibilityReport>> {
+        let url = format!("{}/compatibility-report", self.base_url);
+        let payload = compatibility_report_payload(producername, api_type, content, stability);
+        match checked(send_json(self.with_auth(self.agent.post(&url)), &payload)) {
+            Ok(mut response) => {
+                self.record_warnings(&response);
+                Ok(Some(body_json(&mut response)?))
+            }
+            Err(Failure::Status(404, response)) => {
+                self.record_warnings(&response);
+                eprintln!("warning: {}", no_report_warning(&self.base_url));
+                Ok(None)
+            }
+            Err(err) => Err(self.map_failure(err, |status, body, _| {
+                let parsed: Option<ErrorBody> = serde_json::from_str(body).ok();
+                let server_message = parsed.map_or_else(|| fallback_message(body), |b| b.error);
+                format!("No compatibility report: {status}: {server_message}")
+            })),
+        }
+    }
+
+    /// The 409 message of a refused provide, with the compatibility report
+    /// after it when the rule is one the report explains. A report that cannot
+    /// be had is a warning; the provide's failure stays what it was.
+    fn with_report(
+        &self,
+        error: Error,
+        producername: &str,
+        entry: &ProvideEntry,
+        content: &str,
+        stability: Stability,
+    ) -> Error {
+        let Error::Api(message) = error else {
+            return error;
+        };
+        match self.report_on(producername, entry.api_type, content, stability) {
+            Ok(Some(report)) => Error::Api(format!(
+                "{message}\n{}\n{report}",
+                report.header(&entry.file)
+            )),
+            Ok(None) => Error::Api(message),
+            Err(Error::Api(failed)) => {
+                eprintln!("warning: {failed}");
+                Error::Api(message)
+            }
+            Err(failed) => {
+                eprintln!("warning: No compatibility report: {failed}");
+                Error::Api(message)
+            }
+        }
+    }
+
     /// Keeps the response's warnings — read before the body consumes it.
     fn record_warnings(&self, response: &Response) {
         let found = warning_lines(response.headers());
@@ -2893,6 +3122,21 @@ impl Client {
             Ok(mut response) => {
                 self.record_warnings(&response);
                 body_json(&mut response)
+            }
+            // A 409 by a rule the compatibility report explains (Sanshain
+            // Service 2.22.0) is followed by the report on the same document.
+            Err(Failure::Status(409, mut response)) => {
+                self.record_warnings(&response);
+                let body = body_string(&mut response).unwrap_or_default();
+                let report = reported_rule(&body);
+                let error = self.map_failure(Failure::Answered(409, body), |status, body, _| {
+                    provide_error_message(status, body, entry.api_type, &entry.file)
+                });
+                if report {
+                    Err(self.with_report(error, producername, entry, &content, stability))
+                } else {
+                    Err(error)
+                }
             }
             Err(err) => Err(self.map_failure(err, |status, body, _| {
                 provide_error_message(status, body, entry.api_type, &entry.file)
