@@ -3,8 +3,9 @@ name: CI
 # sanshain-rs's gates. The standard's part comes from paxel/gates: the OSV gate, the Rust gate
 # (format, lint set, clippy, tests, coverage ratchet) and SonarQube Cloud. The job on the
 # oldest supported Rust is the repository's own (docs/adr/0001-move-to-gates.md).
-# A branch gets its run through its pull request; a run per push as well would be the same
-# jobs twice, and SonarQube Cloud analyses only the default branch and pull requests.
+# A branch gets its run through its pull request. summer gets one run per merge (the ruleset
+# lets code in only through a pull request): SonarQube Cloud keeps summer's analysis and its
+# badges current from it, and needs the coverage the test jobs measure, so they run with it.
 on:
   push:
     branches: [summer]
@@ -24,12 +25,12 @@ jobs:
   # Known vulnerabilities and licences of every dependency: osv-scanner decided by gates'
   # osv_gate.py. What is accepted stands in osv-scanner.toml.
   vulns:
-    uses: paxel/gates/.github/workflows/vulns.yml@dbf6f6086174ef97fe465d3ffee31bf3985f5b81 # v1.4.1
+    uses: paxel/gates/.github/workflows/vulns.yml@5933c5f4ec6466db19d5531f8fc34b34dbab698e # v1.6.1
 
   # On the Rust release rust-toolchain.toml pins. Linux only: the release ships source, as
   # crates, and no binary for any system.
   rust:
-    uses: paxel/gates/.github/workflows/rust.yml@dbf6f6086174ef97fe465d3ffee31bf3985f5b81 # v1.4.1
+    uses: paxel/gates/.github/workflows/rust.yml@5933c5f4ec6466db19d5531f8fc34b34dbab698e # v1.6.1
 
   # The README promises this floor, so it is built and tested, not just declared.
   # Keep in sync with `rust-version` in the workspace Cargo.toml.
@@ -48,6 +49,6 @@ jobs:
 
   sonar:
     needs: rust
-    uses: paxel/gates/.github/workflows/sonar.yml@dbf6f6086174ef97fe465d3ffee31bf3985f5b81 # v1.4.1
+    uses: paxel/gates/.github/workflows/sonar.yml@5933c5f4ec6466db19d5531f8fc34b34dbab698e # v1.6.1
     secrets:
       sonar-token: ${{ secrets.SQ_TOKEN }}

@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Internal
 - Rust 1.100.0 → 1.100.1.
+- Workflow actions: paxel/gates v1.4.1 → v1.6.1; tests and scans run on pull requests, a release can be tagged on a green pull request ([sanrs-1015](https://github.com/paxel/sanshain-rs/issues/30)).
 
 ---
 
