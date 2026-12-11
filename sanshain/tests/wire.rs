@@ -2042,7 +2042,7 @@ fn a_failed_compatibility_report_is_an_error() {
     match client.compatibility_report("demo-service", &entry, Stability::Snapshot) {
         Err(err) => assert_eq!(
             err.to_string(),
-            "compatibility report failed (400): document has no version"
+            "No compatibility report: 400: document has no version"
         ),
         Ok(report) => panic!("expected an error, got {report:?}"),
     }

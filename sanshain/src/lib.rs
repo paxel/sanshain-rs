@@ -2974,7 +2974,7 @@ impl Client {
             Err(err) => Err(self.map_failure(err, |status, body, _| {
                 let parsed: Option<ErrorBody> = serde_json::from_str(body).ok();
                 let server_message = parsed.map_or_else(|| fallback_message(body), |b| b.error);
-                format!("compatibility report failed ({status}): {server_message}")
+                format!("No compatibility report: {status}: {server_message}")
             })),
         }
     }
@@ -3001,7 +3001,7 @@ impl Client {
                 Error::Api(message)
             }
             Err(failed) => {
-                eprintln!("warning: compatibility report failed: {failed}");
+                eprintln!("warning: No compatibility report: {failed}");
                 Error::Api(message)
             }
         }

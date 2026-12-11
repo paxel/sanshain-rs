@@ -1935,3 +1935,27 @@ fn a_refused_provide_prints_the_report_on_stderr() {
     );
     drop(joined_requests(handle));
 }
+
+#[test]
+fn a_refused_provide_whose_report_fails_warns_before_its_error() {
+    let (url, handle) = mock_server(vec![
+        http_response(
+            "409 Conflict",
+            r#"{"error":"version 1.4.0 is breaking","proposed_version":"2.0.0","rule":"immutable_ga"}"#,
+        ),
+        version_response("2.22.0"),
+        http_response("500 Internal Server Error", r#"{"error":"boom"}"#),
+        version_response("2.22.0"),
+    ]);
+    let dir = compatibility_project("compat_provide_failed", &url, "");
+    let output = run(&dir, &["provide"], &[]);
+    assert_failure(&output);
+    let err = stderr(&output);
+    let warning = err.find("warning: No compatibility report: 500: boom\n");
+    let error = err.find("provide rejected (409): version 1.4.0 is breaking");
+    assert!(
+        matches!((warning, error), (Some(w), Some(e)) if w < e),
+        "{err}"
+    );
+    drop(joined_requests(handle));
+}
