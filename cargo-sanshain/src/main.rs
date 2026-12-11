@@ -339,12 +339,7 @@ fn report_all(
         let Some(report) = checked(mode, &client.take_warnings(), report)? else {
             return Ok(());
         };
-        println!(
-            "Compatibility of {} {} as {}:",
-            entry.api_type,
-            entry.file.display(),
-            stability.as_str()
-        );
+        println!("{}", report.header(&entry.file));
         println!("{report}");
         if !report.accepted {
             refused.push(entry.file.display().to_string());

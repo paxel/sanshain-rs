@@ -1835,7 +1835,8 @@ fn compatibility_prints_the_report_and_passes_when_the_provide_would_be_accepted
     assert_success(&output);
     let out = stdout(&output);
     assert!(
-        out.contains("specs/openapi.yaml as ga:\nCompared with GA 1.3.0.\npath_removed /orders: Path '/orders' was removed\nKeep GET /orders.\npaths:\n  /orders: {}\n"),
+        out.contains("Compatibility of demo-service 1.4.0 (openapi, ga) from ")
+            && out.contains("specs/openapi.yaml: accepted\nCompared with 1.3.0 (ga)\nCompared with GA 1.3.0.\npath_removed /orders: Path '/orders' was removed\nKeep GET /orders.\npaths:\n  /orders: {}\n"),
         "{out}"
     );
     let requests = joined_requests(handle);
@@ -1854,7 +1855,7 @@ fn compatibility_fails_when_the_provide_would_be_refused_unless_best_effort() {
     let output = run(&dir, &["compatibility"], &[]);
     assert_failure(&output);
     assert!(
-        stdout(&output).contains("as snapshot:"),
+        stdout(&output).contains("specs/openapi.yaml: refused\nCompared with 1.3.0 (ga)\n"),
         "{}",
         stdout(&output)
     );

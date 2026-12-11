@@ -1982,6 +1982,10 @@ fn the_compatibility_report_sends_the_document_and_reads_every_field() {
     );
     assert_eq!(report.proposals[0].new_path.as_deref(), Some("/v2/orders"));
     assert_eq!(
+        report.header(std::path::Path::new("specs/openapi.yaml")),
+        "Compatibility of demo-service 1.4.0 (openapi, snapshot) from specs/openapi.yaml: refused (breaking_without_major)\nCompared with 1.3.0 (ga), impact major"
+    );
+    assert_eq!(
         report.to_string(),
         "1 change breaks Consumers of GA 1.3.0.\npath_removed /orders: Path '/orders' was removed\nKeep GET /orders and add GET /v2/orders.\npaths:\n  /orders: {}"
     );
@@ -2009,6 +2013,10 @@ fn a_report_without_a_baseline_is_its_explanation() {
     assert!(report.accepted);
     assert_eq!(report.baseline, None);
     assert_eq!(report.to_string(), "No GA to compare with.");
+    assert_eq!(
+        report.header(std::path::Path::new("specs/events.yaml")),
+        "Compatibility of p 1.0.0 (asyncapi, snapshot) from specs/events.yaml: accepted"
+    );
     assert_eq!(
         json_body(&joined_requests(handle)[0])["api_type"],
         "asyncapi"
@@ -2069,7 +2077,7 @@ fn a_provide_refused_by_a_reported_rule_carries_the_report() {
             "{message}"
         );
         assert!(
-            message.ends_with("\n1 change breaks Consumers of GA 1.3.0.\npath_removed /orders: Path '/orders' was removed\nKeep GET /orders and add GET /v2/orders.\npaths:\n  /orders: {}"),
+            message.contains("openapi.yaml: refused (breaking_without_major)\nCompared with 1.3.0 (ga), impact major\n1 change breaks Consumers of GA 1.3.0.\npath_removed /orders: Path '/orders' was removed\nKeep GET /orders and add GET /v2/orders.\npaths:\n  /orders: {}"),
             "{message}"
         );
         let requests = joined_requests(handle);

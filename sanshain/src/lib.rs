@@ -1757,6 +1757,37 @@ pub struct CompatibilityReport {
     pub proposals: Vec<CompatibilityProposal>,
 }
 
+impl CompatibilityReport {
+    /// The lines that start a printed report: what was checked and whether
+    /// its provide would be accepted, then the GA it was compared with, when
+    /// there is one.
+    pub fn header(&self, file: &Path) -> String {
+        let verdict = match (self.accepted, &self.rule) {
+            (true, _) => "accepted".to_string(),
+            (false, Some(rule)) => format!("refused ({rule})"),
+            (false, None) => "refused".to_string(),
+        };
+        let mut header = format!(
+            "Compatibility of {} {} ({}, {}) from {}: {verdict}",
+            self.producername,
+            self.version,
+            self.api_type,
+            self.stability,
+            file.display()
+        );
+        if let Some(baseline) = &self.baseline {
+            header.push_str(&format!(
+                "\nCompared with {} ({})",
+                baseline.version, baseline.stability
+            ));
+            if let Some(impact) = &self.impact {
+                header.push_str(&format!(", impact {impact}"));
+            }
+        }
+        header
+    }
+}
+
 impl std::fmt::Display for CompatibilityReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.explanation)?;
@@ -2994,7 +3025,10 @@ impl Client {
             return error;
         };
         match self.report_on(producername, entry.api_type, content, stability) {
-            Ok(Some(report)) => Error::Api(format!("{message}\n{report}")),
+            Ok(Some(report)) => Error::Api(format!(
+                "{message}\n{}\n{report}",
+                report.header(&entry.file)
+            )),
             Ok(None) => Error::Api(message),
             Err(Error::Api(failed)) => {
                 eprintln!("warning: {failed}");
