@@ -168,7 +168,7 @@ jobs:
       # softprops updates an existing release rather than failing on it, so a re-run for
       # the same tag is safe.
       - name: Create or update the release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           body_path: notes.md
